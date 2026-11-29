@@ -206,6 +206,8 @@ def run_md_nvt(
     # the experimental energy adapter on restart (including hybrid MC).
     if cfg.mace_energy_only:
         metadata["mace_energy_only"] = True
+    if cfg.mace_graph_format != "dense":
+        metadata["mace_graph_format"] = cfg.mace_graph_format
     accepted_events = 0
     steps_done = 0
     relaxation_elapsed = 0.0

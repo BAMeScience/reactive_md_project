@@ -252,3 +252,45 @@ def test_classical_relaxation_rejects_external_kernel_cache():
     with pytest.raises(ValueError, match='explicit MD backend'):
         run_relaxation(neighbor, override=False, kernel_cache=relaxation.LangevinKernelCache())
     assert neighbor.allocations == []
+
+
+class SparseNeighbor(NamedTuple):
+    idx: object
+    updates: object
+    did_buffer_overflow: object
+
+    @property
+    def format(self):
+        return partition.Sparse
+
+
+class SparseNeighborFunction:
+    def __init__(self, sufficient=False):
+        self.sufficient = sufficient
+        self.requests = []
+
+    def allocate(self, positions, *, extra_capacity=0):
+        self.requests.append(extra_capacity)
+        width = 2 if self.sufficient or extra_capacity else 1
+        return SparseNeighbor(jnp.zeros((2, width), dtype=jnp.int32),
+                              jnp.asarray(0), jnp.asarray(False))
+
+    def update(self, positions, neighbor):
+        updates = neighbor.updates + 1
+        overflow = neighbor.did_buffer_overflow | ((updates >= 2) & (neighbor.idx.shape[-1] < 2))
+        return neighbor._replace(updates=updates, did_buffer_overflow=overflow)
+
+
+def test_sparse_mace_relaxation_replays_rng(x64_enabled):
+    def energy(r, nl):
+        return jnp.sum(r**2) / 2
+    adequate = SparseNeighborFunction(sufficient=True)
+    recovery = SparseNeighborFunction()
+    baseline = run_relaxation(adequate, dtype=jnp.float64, md_energy_fn=energy)
+    result = run_relaxation(recovery, dtype=jnp.float64, md_energy_fn=energy)
+    assert recovery.requests == [0, 1]
+    assert result[3].idx.shape[-1] == 2
+    assert not bool(result[3].did_buffer_overflow)
+    np.testing.assert_array_equal(result[0], baseline[0])
+    for actual, expected in zip(result[1:3], baseline[1:3]):
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)

@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax_md import simulate, partition
 from .performance import PerformanceTimer
+from .mace_capacity import is_sparse, recovery_target, allocation_shortfall
 
 
 # Short chunks limit how much work must be replayed after an overflow.
@@ -205,7 +206,7 @@ def langevin_relax_with_nlist(
             if attempt == _MAX_NLIST_RETRIES:
                 break
             if min_capacity:
-                extra_capacity += max(min_capacity - width, 8 if overflow else 1)
+                extra_capacity += allocation_shortfall(nl, positions, min_capacity, overflow)
             else:
                 extra_capacity = max(8, 2 * extra_capacity)
         raise RuntimeError(
@@ -264,12 +265,12 @@ def langevin_relax_with_nlist(
                 'langevin_overflow_recovery', attempt=attempt, chunk_steps=chunk,
             ) as wait:
                 if (md_energy_fn is not None and hasattr(nlist, "idx")
-                        and getattr(nlist, "format", None) == partition.Dense):
-                    width = int(nlist.idx.shape[-1])
-                    growth = max(8, (width + 9) // 10)
+                        and (getattr(nlist, "format", None) == partition.Dense
+                             or is_sparse(nlist))):
+                    growth, target = recovery_target(nlist, state.position)
                     nlist = allocate_valid_nlist(
                         state.position, extra_capacity=growth,
-                        min_capacity=width + growth,
+                        min_capacity=target,
                     )
                 else:
                     nlist = allocate_valid_nlist(

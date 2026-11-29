@@ -58,6 +58,10 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
         raise ValueError("MACE-MC is only supported in metropolis mode")
     if cfg.reaction_mode == "metropolis" and cfg.use_mace_md and not cfg.use_mace_mc:
         raise ValueError("Metropolis with MACE-MD requires MACE-MC")
+    if cfg.mace_graph_format not in ("dense", "sparse"):
+        raise ValueError("Unsupported MACE graph format")
+    if cfg.mace_graph_format != "dense" and not (cfg.use_mace_mc or cfg.use_mace_md):
+        raise ValueError("Sparse graph requires a MACE backend")
     if cfg.mace_energy_only and not (cfg.use_mace_mc or cfg.use_mace_md):
         raise ValueError("mace_energy_only requires a MACE backend")
     if restart_path is not None and checkpoint_path is None:
@@ -289,6 +293,8 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             )
             if cfg.mace_energy_only:
                 md_backend_id = fingerprint(md_backend_id, "mace-energy-only-v1")
+            if cfg.mace_graph_format != "dense":
+                md_backend_id = fingerprint(md_backend_id, "mace-graph-v1", cfg.mace_graph_format)
 
         (
             _mace_disp_fn,
@@ -304,7 +310,9 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             dr_threshold=cfg.mace_dr_threshold,
             capacity_multiplier=cfg.mace_capacity_multiplier,
             **({"energy_only": True} if cfg.mace_energy_only else {}),
+            **({"graph_format": cfg.mace_graph_format} if cfg.mace_graph_format != "dense" else {}),
         )
+        print(f"MACE graph format: {cfg.mace_graph_format}")
         if cfg.mace_energy_only:
             print("MACE energy-only adapter: experimental (validated model required)")
 
@@ -557,6 +565,9 @@ def cli(argv=None):
         action="store_true",
         help="Use MACE-JAX forces for NVT MD integration.",
     )
+    parser.add_argument("--mace-graph-format", choices=("dense", "sparse"),
+                        default=default_cfg.mace_graph_format,
+                        help="MACE graph representation (sparse is opt-in)")
     parser.add_argument("--mace-energy-only", action="store_true",
                         help="Experimental: disable internal model force calculation; benchmark first")
     parser.add_argument("--mace-source", default=default_cfg.mace_source)
@@ -619,6 +630,7 @@ def cli(argv=None):
         mace_dr_threshold=args.mace_dr_threshold,
         mace_capacity_multiplier=args.mace_capacity_multiplier,
         mace_energy_only=args.mace_energy_only,
+        mace_graph_format=args.mace_graph_format,
     )
 
     main(

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Benchmark the actual X64 MACE scalar energy and force kernels in isolation.
 
-Run each mode in a separate process. Use --compare-to on the energy-only run
-with the legacy JSON to check energy, force, model and graph equivalence.
+Run each mode in a separate process. Use --compare-to on experimental runs
+with a legacy JSON to check energy, force, model and graph equivalence.
+Sparse mode requires a newly generated legacy report with graph diagnostics.
 This does not modify production inputs, checkpoints, or simulation outputs.
 """
 from __future__ import annotations
@@ -27,6 +28,31 @@ def array_digest(array):
     h.update(str(a.shape).encode())
     h.update(a.tobytes())
     return h.hexdigest()
+
+
+def graph_statistics(idx, atoms, graph_format):
+    """Canonical directed edge multiset; preserve multiplicities and reject bad indices."""
+    idx = np.asarray(idx)
+    if idx.ndim != 2 or not np.issubdtype(idx.dtype, np.integer):
+        raise ValueError('Expected a two-dimensional integer neighbor array')
+    if np.any(idx < 0) or np.any(idx > atoms):
+        raise ValueError('Invalid neighbor index')
+    if graph_format == 'dense' and idx.shape[0] == atoms:
+        senders = np.broadcast_to(np.arange(atoms)[:, None], idx.shape).ravel()
+        receivers = idx.ravel()
+    elif graph_format == 'sparse' and idx.shape[0] == 2:
+        receivers, senders = idx
+    else:
+        raise ValueError('Unexpected neighbor format or shape')
+    valid = (receivers < atoms) & (senders < atoms)
+    edges = np.sort(receivers[valid].astype(np.int64) * atoms + senders[valid])
+    if np.any(edges // atoms == edges % atoms):
+        raise ValueError('Unexpected self edge')
+    slots = len(valid)
+    return {'directed_edges_sha256': array_digest(edges), 'valid_edges': len(edges),
+            'allocated_slots': slots, 'padding_slots': slots - len(edges),
+            'occupancy': len(edges) / slots if slots else 0.,
+            'max_degree': int(np.bincount(senders[valid], minlength=atoms).max()) if atoms else 0}
 
 
 def synchronized_call(fn, *args):
@@ -78,12 +104,24 @@ def benchmark_kernel(fn, args, warmup, repeats):
 
 def compare_reports(reference, candidate, *, energy_atol, force_atol, force_rtol):
     for field in ('model_id', 'source', 'variant', 'positions_sha256', 'box_sha256',
-                  'species_sha256', 'neighbor_sha256', 'neighbor_shape', 'versions',
-                  'backend', 'device_kind', 'dtype', 'capacity_multiplier', 'dr_threshold'):
+                  'species_sha256', 'versions',
+                  'backend', 'device_kind', 'dtype', 'dr_threshold'):
         if reference[field] != candidate[field]:
             raise ValueError(f'Benchmark input mismatch: {field}')
-    if reference['mode'] != 'legacy' or candidate['mode'] != 'energy-only':
-        raise ValueError('Comparison requires legacy reference and energy-only candidate')
+    if reference['mode'] != 'legacy' or candidate['mode'] not in ('energy-only', 'sparse'):
+        raise ValueError('Comparison requires legacy reference and experimental candidate')
+    if candidate['mode'] == 'sparse':
+        if reference['graph']['directed_edges_sha256'] != candidate['graph']['directed_edges_sha256']:
+            raise ValueError('Physical neighbor edge multiset differs')
+        for field in ('model_edges_sha256', 'model_shifts_sha256'):
+            if reference['graph'][field] != candidate['graph'][field]:
+                raise ValueError(f'Model graph mismatch: {field}')
+        if reference['feature_dtypes'] != candidate['feature_dtypes']:
+            raise ValueError('Featurizer dtype changed')
+    else:
+        for field in ('neighbor_sha256', 'neighbor_shape', 'capacity_multiplier'):
+            if reference[field] != candidate[field]:
+                raise ValueError(f'Benchmark input mismatch: {field}')
     for key in ('energy', 'force'):
         if reference['kernels'][key]['dtype'] != candidate['kernels'][key]['dtype']:
             raise ValueError(f'Kernel output dtype changed: {key}')
@@ -113,7 +151,7 @@ def main():
                         help='Optional trusted immutable checkpoint for coordinates; uses original data for species')
     parser.add_argument('--source', default='mp')
     parser.add_argument('--variant', default='small-0b2')
-    parser.add_argument('--mode', choices=('legacy', 'energy-only'), required=True)
+    parser.add_argument('--mode', choices=('legacy', 'energy-only', 'sparse'), required=True)
     parser.add_argument('--capacity-multiplier', type=float, default=1.25)
     parser.add_argument('--dr-threshold', type=float, default=.5)
     parser.add_argument('--warmup', type=int, default=3)
@@ -132,8 +170,8 @@ def main():
             np.isfinite(x) and x >= 0 for x in
             (args.energy_atol, args.force_atol, args.force_rtol)):
         parser.error('Invalid timing or comparison parameters')
-    if args.compare_to is not None and args.mode != 'energy-only':
-        parser.error('--compare-to requires --mode energy-only')
+    if args.compare_to is not None and args.mode == 'legacy':
+        parser.error('--compare-to requires an experimental mode')
     from reactive_md.extract_params_oplsaa import parse_lammps_data
     from reactive_md.mace_setup import build_mace_model
     from reactive_md.mace_energy import build_mace_energy_system
@@ -159,15 +197,43 @@ def main():
         del saved
     model, config, _, model_id = build_mace_model(
         source=args.source, variant=args.variant, return_backend_id=True)
-    _, _, neighbor_fn, make_energy = build_mace_energy_system(
+    displacement, _, neighbor_fn, make_energy = build_mace_energy_system(
         jax_model=model, jax_model_config=config, z_atomic=z, box0=box,
         ensemble='nve', dr_threshold=args.dr_threshold,
         capacity_multiplier=args.capacity_multiplier,
-        energy_only=args.mode == 'energy-only')
+        energy_only=args.mode == 'energy-only',
+        graph_format='sparse' if args.mode == 'sparse' else 'dense')
     neighbors = neighbor_fn.allocate(positions)
     neighbors = neighbor_fn.update(positions, neighbors)
     if bool(np.asarray(neighbors.did_buffer_overflow)):
         raise RuntimeError('Initial benchmark neighbor list overflowed; choose a sufficient capacity')
+
+    graph = graph_statistics(neighbors.idx, len(positions),
+                             'sparse' if args.mode == 'sparse' else 'dense')
+    print(json.dumps(graph), flush=True)
+
+    if args.compare_to is not None and args.mode == 'sparse':
+        reference = json.loads(args.compare_to.read_text())
+        if reference.get('graph', {}).get('directed_edges_sha256') != graph['directed_edges_sha256']:
+            raise ValueError('Physical neighbor edge multiset differs; regenerate dense reference if needed')
+    # Inspect the actual installed featurizer rather than assuming X64 output
+    # implies that every intermediate is float64.
+    from jax_md._nn.mace.featurizer import mace_featurizer
+    features = mace_featurizer(displacement, config, z, fractional_coordinates=False)(
+        positions, neighbors, box=box)
+    feature_dtypes = {key: str(value.dtype) for key, value in features.items()
+                      if hasattr(value, 'dtype')}
+    # Verify the actual model graph, including periodic shifts for valid edges.
+    edge_index = np.asarray(features['edge_index'])
+    shifts = np.asarray(features['shifts'])
+    valid = edge_index[0] != edge_index[1]
+    ids = edge_index[0, valid].astype(np.int64) * len(positions) + edge_index[1, valid]
+    order = np.argsort(ids, kind='stable')
+    graph['model_edges_sha256'] = array_digest(ids[order])
+    graph['model_shifts_sha256'] = array_digest(shifts[valid][order])
+    graph['model_edge_slots'] = int(edge_index.shape[1])
+    del features, edge_index, shifts, ids, order, valid
+    print(json.dumps({'graph': graph, 'feature_dtypes': feature_dtypes}), flush=True)
 
     def energy(R, nl):
         return make_energy(nl)(R, box=box)
@@ -190,7 +256,7 @@ def main():
               'atoms': len(positions), 'checkpoint_step': checkpoint_step, 'positions_sha256': array_digest(positions),
               'box_sha256': array_digest(box), 'species_sha256': array_digest(z),
               'neighbor_sha256': array_digest(neighbors.idx),
-              'neighbor_shape': list(neighbors.idx.shape),
+              'neighbor_shape': list(neighbors.idx.shape), 'graph': graph, 'feature_dtypes': feature_dtypes,
               'capacity_multiplier': args.capacity_multiplier, 'dr_threshold': args.dr_threshold,
               'warmup': args.warmup, 'repeats': args.repeats,
               'kernels': {'energy': energy_stats, 'force': force_stats},

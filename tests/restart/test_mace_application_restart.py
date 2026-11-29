@@ -136,6 +136,11 @@ def test_application_restart_equivalence(tmp_path, surrogate_mace, mode, accept)
     assert split_path.read_bytes() == checkpoint_bytes
     assert [path.read_bytes() for path in split_outputs] == before
 
+    with pytest.raises(ValueError, match='metadata'):
+        lipf6.main(replace(split_cfg, mace_graph_format="sparse"), restart_path=str(split_path))
+    assert split_path.read_bytes() == checkpoint_bytes
+    assert [path.read_bytes() for path in split_outputs] == before
+
     resumed = lipf6.main(split_cfg, restart_path=str(split_path), checkpoint_every_steps=2)
     expected, actual = load_checkpoint(full_path), load_checkpoint(split_path)
     assert actual['steps_done'] == expected['steps_done'] == 4

@@ -271,6 +271,8 @@ def test_mace_checkpoint_identity_forwarded_to_generic_driver(
     assert calls[-1]['md_backend_id'] != original
     lipf6_app.main(replace(cfg, mace_energy_only=True), checkpoint_path=path)
     assert calls[-1]['md_backend_id'] != original
+    lipf6_app.main(replace(cfg, mace_graph_format="sparse"), checkpoint_path=path)
+    assert calls[-1]["md_backend_id"] != original
     model_id[0] = 'weights-b'
     lipf6_app.main(cfg, checkpoint_path=path)
     assert calls[-1]['md_backend_id'] != original
@@ -290,3 +292,11 @@ def test_cli_energy_only_is_explicit(monkeypatch):
     lipf6_app.cli(['--data', 'data', '--settings', 'settings', '--use-mace-mc'])
     lipf6_app.cli(['--data', 'data', '--settings', 'settings', '--use-mace-mc', '--mace-energy-only'])
     assert [c.mace_energy_only for c in configs] == [False, True]
+
+
+def test_cli_sparse_graph_is_explicit(monkeypatch):
+    configs = []
+    monkeypatch.setattr(lipf6_app, 'main', lambda cfg, **kwargs: configs.append(cfg))
+    lipf6_app.cli(['--data', 'data', '--settings', 'settings', '--use-mace-mc'])
+    lipf6_app.cli(['--data', 'data', '--settings', 'settings', '--use-mace-mc', '--mace-graph-format', 'sparse'])
+    assert [c.mace_graph_format for c in configs] == ['dense', 'sparse']

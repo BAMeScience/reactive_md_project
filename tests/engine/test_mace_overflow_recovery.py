@@ -130,3 +130,46 @@ def test_mace_persistent_chunk_overflow_fails_closed():
     with pytest.raises(RuntimeError, match='overflow persisted'):
         stepper.advance(state, neighbor(100), chunk=1000)
     assert refreshed == [110, 121]
+
+
+def test_sparse_recovery_uses_per_atom_allocation_units():
+    stepper, state, requests, refreshed = setup()
+    pos = jnp.ones((100, 3))
+    state = replace(state, position=pos, momentum=pos * 2, force=-2 * pos)
+    def sparse(width):
+        nl = neighbor(width)
+        nl.format = SimpleNamespace(name='Sparse')
+        return nl
+    def allocate(positions, *, extra_capacity):
+        np.testing.assert_array_equal(positions, state.position)
+        requests.append(extra_capacity)
+        return sparse(970 + 100 * extra_capacity)
+    stepper.neighbor_fn.allocate = allocate
+    def chunk(s, nl, *, chunk):
+        np.testing.assert_array_equal(s.position, state.position)
+        if nl.idx.shape[-1] < 1100:
+            return replace(s, position=s.position + 99), nl, True
+        return s, nl, False
+    stepper.md_chunk = chunk
+    result, nl = stepper.advance(state, sparse(1000), chunk=50)
+    assert requests == [1, 2]
+    assert nl.idx.shape[-1] == 1170
+    assert refreshed == [1170]
+    np.testing.assert_array_equal(result.position, state.position)
+
+
+def test_sparse_recovery_target_on_production_size():
+    from reactive_md.mace_capacity import recovery_target, allocation_shortfall
+    nl = neighbor(408102)
+    nl.format = SimpleNamespace(name='Sparse')
+    pos = np.empty((5264, 3))
+    assert recovery_target(nl, pos) == (8, 448913)
+    assert allocation_shortfall(nl, pos, 448913, False) == 8
+    assert allocation_shortfall(nl, pos, 408102, True) == 1
+
+
+def test_sparse_capacity_target_respects_physical_limit():
+    from reactive_md.mace_capacity import recovery_target
+    nl = neighbor(90)
+    nl.format = SimpleNamespace(name='Sparse')
+    assert recovery_target(nl, np.empty((10, 3))) == (1, 90)

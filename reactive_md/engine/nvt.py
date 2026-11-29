@@ -15,6 +15,7 @@ import numpy as np
 
 from ..config import SimConfig
 from ..performance import PerformanceTimer
+from ..mace_capacity import recovery_target, allocation_shortfall
 from .contracts import ReactionOutcome
 from ..md_units import md_unit_factors
 
@@ -154,12 +155,8 @@ class NVTStepper:
             if not overflow and width >= min_capacity:
                 return nl
             if min_capacity:
-                # Dense MACE capacity is measured per atom. The rolled-back
-                # geometry may need fewer slots than the overflowing geometry.
-                # Increase the additive request by the actual shortfall; do
-                # not evaluate forces on a list below the recovery target.
-                extra_capacity += max(
-                    min_capacity - width, 8 if overflow else 1
+                extra_capacity += allocation_shortfall(
+                    nl, positions, min_capacity, overflow
                 )
             else:
                 extra_capacity = max(8, 2 * extra_capacity)
@@ -208,9 +205,7 @@ class NVTStepper:
                     raise FloatingPointError('Nonfinite momenta in accepted NVT chunk')
                 return trial_state, trial_nlist
             if mace_md:
-                width = int(nlist.idx.shape[-1])
-                # Grow by about 10%, not by the entire padded width.
-                extra_capacity = max(8, (width + 9) // 10)
+                extra_capacity, target = recovery_target(nlist, state.position)
             self._neighbor_diagnostic(
                 'chunk_overflow', nlist, attempt=attempt,
                 extra_capacity=extra_capacity,
@@ -225,7 +220,7 @@ class NVTStepper:
                 if mace_md:
                     nlist = self.allocate_valid_nlist(
                         state.position, extra_capacity=extra_capacity,
-                        min_capacity=width + extra_capacity,
+                        min_capacity=target,
                     )
                 else:
                     nlist = self.allocate_valid_nlist(

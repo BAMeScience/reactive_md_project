@@ -23,7 +23,10 @@ def build_mace_energy_system(
     dr_threshold=0.5,
     capacity_multiplier=6.0,
     energy_only=False,
+    graph_format="dense",
 ):
+    if graph_format not in ("dense", "sparse"):
+        raise ValueError("Unsupported MACE graph format")
     use_fractional = ensemble == "npt"
 
     displacement_fn, shift_fn = space.periodic_general(
@@ -37,7 +40,7 @@ def build_mace_energy_system(
         float(jax_model_config["r_max"]),
         dr_threshold=dr_threshold,
         capacity_multiplier=capacity_multiplier,
-        format=partition.Dense,
+        format=partition.Dense if graph_format == "dense" else partition.Sparse,
         fractional_coordinates=use_fractional,
     )
 

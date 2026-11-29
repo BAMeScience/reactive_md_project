@@ -67,4 +67,5 @@ class SimConfig:
     mace_capacity_multiplier: float = 1.25
     # Experimental: only enable after actual model energy/force equivalence checks.
     mace_energy_only: bool = False
+    mace_graph_format: str = "dense"
 
