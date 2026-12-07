@@ -1,5 +1,6 @@
 
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import jax.numpy as jnp
 import pytest
@@ -10,9 +11,9 @@ from reactive_md.reactions import lipf6_driver
 from reactive_md.reactions.lipf6_output import LiPF6OutputObserver
 
 
-class FakeNeighbor:
-    def __init__(self, overflow):
-        self.did_buffer_overflow = jnp.asarray(overflow)
+class FakeNeighbor(NamedTuple):
+    did_buffer_overflow: object
+    idx: object
 
     def update(self, positions):
         return self
@@ -26,15 +27,17 @@ class FakeNeighborFunction:
     def allocate(self, positions, *, extra_capacity=0):
         self.capacities.append(extra_capacity)
         overflow = self.always_overflow or extra_capacity < 8
-        return FakeNeighbor(overflow)
+        return FakeNeighbor(jnp.asarray(overflow), jnp.asarray([[len(self.capacities)]], dtype=jnp.int32))
 
 
-def make_observer(neighbor_fn):
+def make_observer(neighbor_fn, energy_fn=None):
     return LiPF6OutputObserver(
         cfg=SimConfig(check_every=10),
         box=jnp.array([10.0, 10.0, 10.0]),
         masses=jnp.ones((1,)),
-        md_energy_fn=lambda positions, neighbors: jnp.asarray(7.0),
+        md_energy_fn=energy_fn if energy_fn is not None else (
+            lambda positions, neighbors: jnp.asarray(7.0)
+        ),
         md_neighbor_fn=neighbor_fn,
     )
 
@@ -88,7 +91,29 @@ def test_mace_observer_rejects_persistent_overflow():
     assert len(neighbor_fn.capacities) == 13
 
 
+def test_mace_observer_reuses_compiled_energy_with_dynamic_inputs(capsys):
+    traces = []
+
+    def energy_fn(positions, neighbors):
+        traces.append(1)
+        return jnp.sum(positions ** 2) + jnp.sum(neighbors.idx)
+
+    neighbor_fn = FakeNeighborFunction()
+    observer = make_observer(neighbor_fn, energy_fn)
+    first = make_observation()
+    observer.on_before_reaction(first)
+    assert "PE= 2.000000" in capsys.readouterr().out
+
+    second = make_observation()
+    second.state.position = jnp.ones((1, 3))
+    observer.on_before_reaction(second)
+    assert "PE= 7.000000" in capsys.readouterr().out
+    assert traces == [1]
+    assert neighbor_fn.capacities == [2, 8, 2, 8]
+
+
 def test_lipf6_wrapper_keeps_observer_with_mace(monkeypatch):
+
     captured = {}
     ff = SimpleNamespace()
     sys = SimpleNamespace(pf6_reacted=jnp.array([False]))
@@ -127,3 +152,43 @@ def test_lipf6_wrapper_keeps_observer_with_mace(monkeypatch):
     assert isinstance(observer, LiPF6OutputObserver)
     assert observer.md_energy_fn is md_energy_fn
     assert observer.md_neighbor_fn is md_neighbor_fn
+
+
+def test_observer_performance_preserves_energy_and_retry(monkeypatch, capsys):
+    import json
+    from reactive_md.performance import PerformanceTimer
+
+    monkeypatch.setenv('REACTIVE_MD_PERFORMANCE', '1')
+    neighbor_fn = FakeNeighborFunction()
+    observer = make_observer(neighbor_fn)
+    with PerformanceTimer().measure('before_reaction_observers', 1):
+        observer.on_before_reaction(make_observation())
+    out = capsys.readouterr().out
+    assert 'PE= 7.000000' in out and neighbor_fn.capacities == [2, 8]
+    prefix = '[REACTIVE_MD PERF] '
+    rows = [json.loads(line[len(prefix):]) for line in out.splitlines()
+            if line.startswith(prefix)]
+    assert [r['stage'] for r in rows] == [
+        'observer_unwrap', 'observer_mace_neighbor_allocate',
+        'observer_mace_neighbor_allocate', 'observer_potential_energy',
+        'observer_kinetic_energy', 'before_reaction_observers']
+    assert all(r['step'] == 1 for r in rows)
+    assert all(r['parent_id'] == rows[3]['span_id'] for r in rows[1:3])
+
+
+@pytest.mark.parametrize('provenance,overflow', [(True, False), (True, True), (False, False)])
+def test_mace_observer_reuses_only_valid_matching_md_list(provenance, overflow, capsys):
+    from dataclasses import replace
+    neighbor_fn = FakeNeighborFunction()
+    observer = make_observer(neighbor_fn, lambda r, n: jnp.sum(n.idx) + jnp.sum(r**2))
+    obs = replace(make_observation(), md_neighbor_list=FakeNeighbor(
+        jnp.asarray(overflow), jnp.array([[17]], dtype=jnp.int32)),
+        md_neighbor_fn=neighbor_fn if provenance else object())
+    observer.on_before_reaction(obs)
+    out = capsys.readouterr().out
+    if provenance and not overflow:
+        assert neighbor_fn.capacities == []
+        assert 'PE= 17.000000' in out
+    else:
+        assert neighbor_fn.capacities == [2, 8]
+        assert 'PE= 2.000000' in out

@@ -44,4 +44,5 @@ class LiPF6Handler:
             metadata=info,
             relaxation_time_ps=relaxation_time_ps,
             reinitialize_thermostat=bool(accepted and relaxation_time_ps),
+            preserve_momenta=bool(accepted and info.get("mace_direct_probe", False)),
         )

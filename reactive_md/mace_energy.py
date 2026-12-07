@@ -22,7 +22,11 @@ def build_mace_energy_system(
     ensemble,
     dr_threshold=0.5,
     capacity_multiplier=6.0,
+    energy_only=False,
+    graph_format="dense",
 ):
+    if graph_format not in ("dense", "sparse"):
+        raise ValueError("Unsupported MACE graph format")
     use_fractional = ensemble == "npt"
 
     displacement_fn, shift_fn = space.periodic_general(
@@ -36,7 +40,7 @@ def build_mace_energy_system(
         float(jax_model_config["r_max"]),
         dr_threshold=dr_threshold,
         capacity_multiplier=capacity_multiplier,
-        format=partition.Dense,
+        format=partition.Dense if graph_format == "dense" else partition.Sparse,
         fractional_coordinates=use_fractional,
     )
 
@@ -59,7 +63,13 @@ def build_mace_energy_system(
                 box=box,
                 perturbation=perturbation,
             )
-            return model_energy(jax_model(batch, compute_stress=False))
+            # Explicit experimental path: upstream JAX-MD requests scalar
+            # energy only when differentiating externally. Keep legacy model
+            # adapters and production checkpoint behavior unchanged by default.
+            model_kwargs = {"compute_stress": False}
+            if energy_only:
+                model_kwargs["compute_force"] = False
+            return model_energy(jax_model(batch, **model_kwargs))
 
         return energy_fn
 

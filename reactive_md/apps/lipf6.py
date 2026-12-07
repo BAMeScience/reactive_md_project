@@ -54,10 +54,24 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
     """Run LiPF6 MD; cfg.steps is the total target step on restart."""
     if cfg.reaction_mode not in ("metropolis", "rate"):
         raise ValueError(f"Unsupported reaction mode: {cfg.reaction_mode!r}")
+    if cfg.common_lj_geometry and cfg.reaction_mode != "metropolis":
+        raise ValueError("Common LJ geometry requires metropolis mode")
     if cfg.reaction_mode == "rate" and cfg.use_mace_mc:
         raise ValueError("MACE-MC is only supported in metropolis mode")
     if cfg.reaction_mode == "metropolis" and cfg.use_mace_md and not cfg.use_mace_mc:
         raise ValueError("Metropolis with MACE-MD requires MACE-MC")
+    if not np.isfinite(cfg.relaxation_time_ps) or cfg.relaxation_time_ps < 0.0:
+        raise ValueError("relaxation_time_ps must be nonnegative and finite")
+    if cfg.relaxation_time_ps == 0.0 and not (
+        cfg.reaction_mode == "metropolis" and cfg.use_mace_md and cfg.use_mace_mc
+    ):
+        raise ValueError("Zero trial relaxation requires full MACE MD/MC in metropolis mode")
+    if cfg.mace_graph_format not in ("dense", "sparse"):
+        raise ValueError("Unsupported MACE graph format")
+    if cfg.mace_graph_format != "dense" and not (cfg.use_mace_mc or cfg.use_mace_md):
+        raise ValueError("Sparse graph requires a MACE backend")
+    if cfg.mace_energy_only and not (cfg.use_mace_mc or cfg.use_mace_md):
+        raise ValueError("mace_energy_only requires a MACE backend")
     if restart_path is not None and checkpoint_path is None:
         checkpoint_path = restart_path
     checkpoint_enabled = checkpoint_path is not None or restart_path is not None
@@ -232,11 +246,16 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
     )  
 
     reaction.set_reference_state(sys)
+    if cfg.common_lj_geometry:
+        from ..reactions.mace_lipf6_geometry import COMMON_LJ_ID, lj_targets
+        pf, lif_target = lj_targets(reaction)
+        print(f"Reaction geometry policy: {COMMON_LJ_ID}; P-F minimum={pf:.6f} Å; Li-F target={lif_target:.6f} Å")
 
     mc_energy_evaluator = None
     md_energy_fn = None
     md_neighbor_fn = None
     md_backend_id = None
+    relaxation_kernel_cache = None
     # Classical Metropolis is the default when MACE-MC is disabled.
     beta = 1.0 / (cfg.kb_real * cfg.temperature_k)
    
@@ -284,6 +303,13 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
                 cfg.relaxation_time_ps, cfg.relaxation_tau_ps,
                 cfg.r_cut, cfg.dr_threshold, cfg.p_type, cfg.f_type, cfg.li_type,
             )
+            if cfg.reaction_mode == "metropolis" and cfg.use_mace_mc:
+                from ..reactions.mace_lipf6_geometry import PROPOSAL_ID
+                md_backend_id = fingerprint(md_backend_id, PROPOSAL_ID)
+            if cfg.mace_energy_only:
+                md_backend_id = fingerprint(md_backend_id, "mace-energy-only-v1")
+            if cfg.mace_graph_format != "dense":
+                md_backend_id = fingerprint(md_backend_id, "mace-graph-v1", cfg.mace_graph_format)
 
         (
             _mace_disp_fn,
@@ -298,7 +324,12 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             ensemble="nve",
             dr_threshold=cfg.mace_dr_threshold,
             capacity_multiplier=cfg.mace_capacity_multiplier,
+            **({"energy_only": True} if cfg.mace_energy_only else {}),
+            **({"graph_format": cfg.mace_graph_format} if cfg.mace_graph_format != "dense" else {}),
         )
+        print(f"MACE graph format: {cfg.mace_graph_format}")
+        if cfg.mace_energy_only:
+            print("MACE energy-only adapter: experimental (validated model required)")
 
         if cfg.use_mace_md:
            if cfg.md_unit_system == "real":
@@ -317,6 +348,8 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
                return energy_factor * energy_eV
 
            md_neighbor_fn = mace_neighbor_fn
+           from ..relaxation import LangevinKernelCache
+           relaxation_kernel_cache = LangevinKernelCache()
 
            print("MD forces: MACE-JAX")
 
@@ -328,6 +361,12 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
            )
 
            print("Metropolis energy: MACE-JAX")
+           if cfg.use_mace_md:
+               from ..reactions.mace_lipf6_geometry import PROPOSAL_ID
+               if not cfg.common_lj_geometry:
+                   print(f"MACE reaction geometry policy: {PROPOSAL_ID[0]}")
+               if cfg.relaxation_time_ps == 0.0:
+                   print("MACE trial relaxation: disabled (direct geometry MC; experimental)")
            beta = 1.0 / (8.617333262e-5 * cfg.temperature_k)
         else:
            print("Metropolis energy: classical force field")
@@ -359,6 +398,7 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
                 reverse_rate_ps=cfg.reverse_rate_ps,
                 md_energy_fn=md_energy_fn,
                 md_neighbor_fn=md_neighbor_fn,
+                relaxation_kernel_cache=relaxation_kernel_cache,
             )
 
         return maybe_react_one_event(
@@ -375,6 +415,7 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             mc_energy_evaluator=mc_energy_evaluator,
             md_energy_fn=md_energy_fn,
             md_neighbor_fn=md_neighbor_fn,
+            relaxation_kernel_cache=relaxation_kernel_cache,
             candidate_log_top_n=cfg.candidate_log_top_n,
             velocities=velocities, masses=masses,
             temperature_k=cfg.temperature_k, kb_real=kb_md,
@@ -382,6 +423,7 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             relaxation_time_ps=cfg.relaxation_time_ps,
             relaxation_tau_ps=cfg.relaxation_tau_ps,
             allow_reverse=cfg.allow_reverse_mc,
+            common_lj_geometry=cfg.common_lj_geometry,
         )
 
     if reaction_step_factory is not None:
@@ -492,6 +534,8 @@ def cli(argv=None):
     parser.add_argument("--allow-reverse-mc", action="store_true",
                         help="Enable exploratory reverse Metropolis proposals")
     parser.add_argument("--relaxation-dt-ps", type=float, default=default_cfg.relaxation_dt_ps)
+    parser.add_argument("--common-lj-geometry", action="store_true",
+                        help="Use common product-side LJ geometry and structural checks for all MC modes")
     parser.add_argument("--relaxation-time-ps", type=float, default=default_cfg.relaxation_time_ps)
     parser.add_argument("--relaxation-tau-ps", type=float, default=default_cfg.relaxation_tau_ps)
 
@@ -545,6 +589,11 @@ def cli(argv=None):
         action="store_true",
         help="Use MACE-JAX forces for NVT MD integration.",
     )
+    parser.add_argument("--mace-graph-format", choices=("dense", "sparse"),
+                        default=default_cfg.mace_graph_format,
+                        help="MACE graph representation (sparse is opt-in)")
+    parser.add_argument("--mace-energy-only", action="store_true",
+                        help="Experimental: disable internal model force calculation; benchmark first")
     parser.add_argument("--mace-source", default=default_cfg.mace_source)
     parser.add_argument("--mace-variant", default=default_cfg.mace_variant)
     parser.add_argument(
@@ -604,6 +653,9 @@ def cli(argv=None):
         mace_variant=args.mace_variant,
         mace_dr_threshold=args.mace_dr_threshold,
         mace_capacity_multiplier=args.mace_capacity_multiplier,
+        mace_energy_only=args.mace_energy_only,
+        mace_graph_format=args.mace_graph_format,
+        common_lj_geometry=args.common_lj_geometry,
     )
 
     main(

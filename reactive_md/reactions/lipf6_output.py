@@ -10,6 +10,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..performance import PerformanceTimer
+
 def _write_dump_frame_if_requested(
     *,
     dump_file,
@@ -227,6 +229,12 @@ class LiPF6OutputObserver:
                 "md_energy_fn and md_neighbor_fn must be provided together"
             )
         self.md_energy_fn = md_energy_fn
+        # Compile the complete scalar evaluation once per observer instead of
+        # dispatching individual MACE operations and materializing intermediates.
+        # Neighbor lists remain dynamic inputs, including after topology changes.
+        self._compiled_md_energy = (
+            jax.jit(md_energy_fn) if md_energy_fn is not None else None
+        )
         self.md_neighbor_fn = md_neighbor_fn
         if self.resume:
             # A restart must not open an existing output with 'w' or 'x':
@@ -339,40 +347,59 @@ class LiPF6OutputObserver:
             self.previous_position = positions
 
     def _dump(self, step, positions):
-        _write_dump_frame_if_requested(
-            dump_file=self.dump_file, dump_writer=self.dump_writer,
-            step=step, box=self.box, atom_ids=self.atom_ids,
-            atom_types=self.atom_types, masses=self.masses,
-            wrapped_positions=positions, unwrapped_positions=self.unwrapped_position,
-        )
+        perf = PerformanceTimer()
+        with perf.measure(
+            'trajectory_dump', step, requested=self.dump_file is not None and self.dump_writer is not None,
+        ):
+            _write_dump_frame_if_requested(
+                dump_file=self.dump_file, dump_writer=self.dump_writer,
+                step=step, box=self.box, atom_ids=self.atom_ids,
+                atom_types=self.atom_types, masses=self.masses,
+                wrapped_positions=positions, unwrapped_positions=self.unwrapped_position,
+            )
 
     def on_before_reaction(self, observation):
         """Called after the MD chunk, before chemistry changes the topology."""
+        perf = PerformanceTimer()
         state = observation.state
         self.disp_fn = observation.ff.disp_fn
-        self._unwrap_to(state.position)
-        if self.md_energy_fn is None:
-            energy = observation.ff.energy_fn(
-                state.position, observation.ff.nlist
-            )['total']
-        else:
-            extra_capacity = 2
-            for _ in range(13):
-                neighbors = self.md_neighbor_fn.allocate(
-                    state.position, extra_capacity=extra_capacity
-                )
-                neighbors = neighbors.update(state.position)
-                if not bool(jnp.asarray(neighbors.did_buffer_overflow)):
-                    break
-                extra_capacity = max(8, 2 * extra_capacity)
+        with perf.measure('observer_unwrap', observation.step) as wait:
+            self._unwrap_to(state.position)
+            wait(self.previous_position, self.unwrapped_position)
+        with perf.measure('observer_potential_energy', step=observation.step):
+            if self.md_energy_fn is None:
+                energy = observation.ff.energy_fn(
+                    state.position, observation.ff.nlist
+                )['total']
             else:
-                raise RuntimeError(
-                    "MACE observer neighbor-list allocation overflowed"
-                )
-            energy = self.md_energy_fn(state.position, neighbors)
-        energy.block_until_ready()
-        kinetic = 0.5 * jnp.sum(self.masses[:, None] * state.velocity ** 2)
-        kinetic.block_until_ready()
+                neighbors = getattr(observation, "md_neighbor_list", None)
+                if (neighbors is None
+                        or getattr(observation, "md_neighbor_fn", None) is not self.md_neighbor_fn
+                        or bool(np.asarray(neighbors.did_buffer_overflow))):
+                    # Legacy observers and invalid/mismatched lists retain the
+                    # original independently allocated energy-reporting path.
+                    extra_capacity = 2
+                    for attempt in range(13):
+                        with perf.measure(
+                            'observer_mace_neighbor_allocate', attempt=attempt, extra_capacity=extra_capacity,
+                        ) as wait:
+                            neighbors = self.md_neighbor_fn.allocate(
+                                state.position, extra_capacity=extra_capacity
+                            )
+                            neighbors = neighbors.update(state.position)
+                            wait(neighbors)
+                        if not bool(jnp.asarray(neighbors.did_buffer_overflow)):
+                            break
+                        extra_capacity = max(8, 2 * extra_capacity)
+                    else:
+                        raise RuntimeError(
+                            "MACE observer neighbor-list allocation overflowed"
+                        )
+                energy = self._compiled_md_energy(state.position, neighbors)
+            energy.block_until_ready()
+        with perf.measure('observer_kinetic_energy', step=observation.step):
+            kinetic = 0.5 * jnp.sum(self.masses[:, None] * state.velocity ** 2)
+            kinetic.block_until_ready()
         self.pre_reacted_count = int(jnp.sum(observation.system.pf6_reacted))
         print(f'[step {observation.step:6d}] PE={float(energy): .6f} '
               f'KE={float(kinetic): .6f} reacted={self.pre_reacted_count}')
@@ -475,6 +502,17 @@ class LiPF6OutputObserver:
             self._dump(step, observation.state.position)
         else:
             self._print_rejected(info)
+
+        if "mace_probe_distances" in info or str(info.get("reason", "")).startswith("mace_"):
+            label = "Common LJ proposal" if info.get("common_lj_geometry") else "MACE proposal"
+            if info.get("mace_direct_probe"):
+                print(f"[step {step}] {label}: {info.get('reason', 'accepted' if events else 'energy_rejected')}; "
+                      f"probe (P-F, Li-F)={info.get('mace_probe_distances')}; "
+                      f"relaxation=disabled; direct dE (eV)={info.get('dE')}", flush=True)
+            else:
+                print(f"[step {step}] {label}: {info.get('reason', 'accepted' if events else 'energy_rejected')}; "
+                      f"probe (P-F, Li-F)={info.get('mace_probe_distances')}; "
+                      f"relaxed (P-F, Li-F)={info.get('mace_relaxed_distances')}", flush=True)
 
         _write_rate_check(
             event_file=self.event_file, step=step, info=info,

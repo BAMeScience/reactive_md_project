@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
+import os
 from typing import TYPE_CHECKING
 
 import jax
@@ -13,6 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..config import SimConfig
+from ..performance import PerformanceTimer
+from ..mace_capacity import recovery_target, allocation_shortfall
 from .contracts import ReactionOutcome
 from ..md_units import md_unit_factors
 
@@ -114,14 +117,53 @@ class NVTStepper:
 
         self.md_chunk = md_chunk
 
-    def allocate_valid_nlist(self, positions, *, extra_capacity=0):
+    def _neighbor_diagnostic(self, event, nlist=None, **details):
+        """Opt-in host-side diagnostics; never called inside a compiled kernel."""
+        if getattr(self, 'md_energy_fn', None) is None:
+            return
+        if os.environ.get('REACTIVE_MD_NLIST_DIAGNOSTICS') != '1':
+            return
+        if nlist is not None:
+            details['idx_shape'] = tuple(nlist.idx.shape)
+        try:
+            stats = jax.devices()[0].memory_stats() or {}
+            for name in ('bytes_in_use', 'peak_bytes_in_use', 'bytes_limit'):
+                if name in stats:
+                    details[name] = stats[name]
+        except (RuntimeError, NotImplementedError, AttributeError):
+            pass
+        print('[MACE NLIST] ' + event + ' ' + ' '.join(
+            f'{key}={value}' for key, value in details.items()
+        ), flush=True)
+
+    def allocate_valid_nlist(self, positions, *, extra_capacity=0, min_capacity=0):
+        perf = PerformanceTimer()
         for attempt in range(self.max_retries + 1):
-            nl = self.neighbor_fn.allocate(
-                positions, extra_capacity=extra_capacity
+            with perf.measure(
+                'nvt_neighbor_allocate', attempt=attempt, extra_capacity=extra_capacity,
+            ) as wait:
+                nl = self.neighbor_fn.allocate(
+                    positions, extra_capacity=extra_capacity
+                )
+                overflow = bool(np.asarray(nl.did_buffer_overflow))
+                wait(nl)
+            self._neighbor_diagnostic(
+                'allocate', nl, attempt=attempt,
+                extra_capacity=extra_capacity, overflow=overflow,
             )
-            if not bool(np.asarray(nl.did_buffer_overflow)):
+            width = int(nl.idx.shape[-1]) if min_capacity else 0
+            if not overflow and width >= min_capacity:
                 return nl
-            extra_capacity = max(8, 2 * extra_capacity)
+            if min_capacity:
+                extra_capacity += allocation_shortfall(
+                    nl, positions, min_capacity, overflow
+                )
+            else:
+                extra_capacity = max(8, 2 * extra_capacity)
+        if min_capacity:
+            raise RuntimeError(
+                'Neighbor-list allocation overflowed or failed to reach minimum capacity'
+            )
         raise RuntimeError('Neighbor-list allocation overflowed after capacity growth')
 
     def initialize(self, key, positions):
@@ -146,26 +188,47 @@ class NVTStepper:
     def advance(self, state, nlist, *, chunk):
         if bool(np.asarray(nlist.did_buffer_overflow)):
             raise RuntimeError('MD chunk started with an overflowing neighbor list')
+        perf = PerformanceTimer()
+        mace_md = getattr(self, 'md_energy_fn', None) is not None
         extra_capacity = max(8, int(nlist.idx.shape[-1]))
         for attempt in range(self.max_retries + 1):
-            trial_state, trial_nlist, overflow = self.md_chunk(
-                state, nlist, chunk=int(chunk)
-            )
+            self._neighbor_diagnostic('chunk_start', nlist, chunk=chunk, attempt=attempt)
+            with perf.measure('nvt_chunk_attempt', attempt=attempt, chunk_steps=chunk) as wait:
+                trial_state, trial_nlist, overflow = self.md_chunk(
+                    state, nlist, chunk=int(chunk)
+                )
+                wait(trial_state, trial_nlist, overflow)
             if not bool(np.asarray(overflow)):
                 if not bool(np.asarray(jnp.all(jnp.isfinite(trial_state.position)))):
                     raise FloatingPointError('Nonfinite positions in accepted NVT chunk')
                 if not bool(np.asarray(jnp.all(jnp.isfinite(trial_state.momentum)))):
                     raise FloatingPointError('Nonfinite momenta in accepted NVT chunk')
                 return trial_state, trial_nlist
+            if mace_md:
+                extra_capacity, target = recovery_target(nlist, state.position)
+            self._neighbor_diagnostic(
+                'chunk_overflow', nlist, attempt=attempt,
+                extra_capacity=extra_capacity,
+            )
             if attempt == self.max_retries:
                 raise RuntimeError(
                     f'Neighbor-list overflow persisted after {self.max_retries} retries'
                 )
-            nlist = self.allocate_valid_nlist(
-                state.position, extra_capacity=extra_capacity
-            )
-            state = self.refresh_force(state, nlist)
-            extra_capacity *= 2
+            with perf.measure(
+                'nvt_overflow_recovery', attempt=attempt, chunk_steps=chunk,
+            ) as wait:
+                if mace_md:
+                    nlist = self.allocate_valid_nlist(
+                        state.position, extra_capacity=extra_capacity,
+                        min_capacity=target,
+                    )
+                else:
+                    nlist = self.allocate_valid_nlist(
+                        state.position, extra_capacity=extra_capacity
+                    )
+                    extra_capacity *= 2
+                state = self.refresh_force(state, nlist)
+                wait(state, nlist)
         raise AssertionError('Unreachable neighbor-list recovery state')
 
     def synchronize(self, state, outcome: ReactionOutcome, *, key=None):
@@ -183,7 +246,9 @@ class NVTStepper:
             # Retain the updated classical FF for subsequent reaction checks.
             self.ff = outcome.ff
 
+        self._neighbor_diagnostic('reaction_sync_start')
         nlist = self.allocate_valid_nlist(outcome.positions)
+        self._neighbor_diagnostic('reaction_sync_allocated', nlist)
 
         if outcome.reinitialize_thermostat:
             if key is None:
