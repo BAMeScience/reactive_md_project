@@ -208,6 +208,9 @@ def run_md_nvt(
         metadata["mace_energy_only"] = True
     if cfg.mace_graph_format != "dense":
         metadata["mace_graph_format"] = cfg.mace_graph_format
+    if getattr(cfg, "common_lj_geometry", False):
+        metadata["common_lj_geometry"] = ("lipf6-common-lj-v1", float(cfg.relaxation_time_ps),
+                                          float(cfg.relaxation_dt_ps), float(cfg.relaxation_tau_ps))
     accepted_events = 0
     steps_done = 0
     relaxation_elapsed = 0.0

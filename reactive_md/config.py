@@ -68,4 +68,5 @@ class SimConfig:
     # Experimental: only enable after actual model energy/force equivalence checks.
     mace_energy_only: bool = False
     mace_graph_format: str = "dense"
+    common_lj_geometry: bool = False
 

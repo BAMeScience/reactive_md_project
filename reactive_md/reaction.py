@@ -11,6 +11,7 @@ from .performance import PerformanceTimer
 from .relaxation import langevin_relax_with_nlist
 
 from .reactions import lipf6
+from .reactions import mace_lipf6_geometry as mace_geometry
 from .topology_opls import remove_terms_in_molid
 from .forcefield import FFBundle, build_forcefield
 
@@ -271,10 +272,18 @@ def maybe_react_one_event(
     relaxation_time_ps: float = 5.0,
     relaxation_tau_ps: float = 0.01,
     allow_reverse: bool = False,
+    common_lj_geometry: bool = False,
 ):
 
     if (md_energy_fn is None) != (md_neighbor_fn is None):
         raise ValueError("md_energy_fn and md_neighbor_fn must be provided together")
+
+    full_mace = md_energy_fn is not None and mc_energy_evaluator is not None
+    direct_mace = full_mace and relaxation_time_ps == 0.0
+    if not np.isfinite(relaxation_time_ps) or relaxation_time_ps < 0.0:
+        raise ValueError("relaxation_time_ps must be nonnegative and finite")
+    if relaxation_time_ps == 0.0 and not full_mace:
+        raise ValueError("Zero trial relaxation requires full MACE MD/MC")
 
     perf = PerformanceTimer()
     pf6_reacted_np = np.array(sys.pf6_reacted, dtype=bool)
@@ -350,6 +359,31 @@ def maybe_react_one_event(
          "candidate_records": candidate_records,
        }, R
 
+    explicit_geometry = full_mace or common_lj_geometry
+    geometry_info = {"mace_direct_probe": True} if direct_mace else {}
+    if common_lj_geometry:
+        geometry_info["common_lj_geometry"] = True
+
+    def geometry_rejection(reason):
+        return key, False, ff, sys, {
+            "mode": "metropolis", "reason": reason,
+            "candidate": candidate_info, "candidate_records": candidate_records,
+            "p_sigma": p_sigma, "p_metropolis": 0.0, "p_total": 0.0,
+            "p_acc": 0.0, **geometry_info,
+        }, R
+
+    # Screen the geometry before paying for the energy or trial relaxation.
+    if explicit_geometry:
+        targets = {"targets": mace_geometry.lj_targets(reaction)} if common_lj_geometry else {}
+        R_mace_probe = mace_geometry.prepare_product(
+            R, reaction, cand, disp_fn=ff.disp_fn, shift_fn=shift_fn, **targets,
+        )
+        if R_mace_probe is None:
+            return geometry_rejection("mace_product_probe_failed")
+        geometry_info["mace_probe_distances"] = mace_geometry.distances(
+            R_mace_probe, reaction, cand, ff.disp_fn,
+        )[:2]
+
     with perf.measure('reaction_energy_before') as wait:
         if mc_energy_evaluator is None:
             nlist_before = ff.neighbor_fn.update(R, ff.nlist)
@@ -381,7 +415,9 @@ def maybe_react_one_event(
         wait(getattr(ff_trial, "nlist", None))
 
     with perf.measure('trial_probe') as wait:
-        if cand.direction == "reverse":
+        if explicit_geometry:
+            R_probe = R_mace_probe
+        elif cand.direction == "reverse":
             R_probe = reaction.prepare_reverse_probe(
                 R, cand, disp_fn=ff_trial.disp_fn, shift_fn=shift_fn,
             )
@@ -403,21 +439,29 @@ def maybe_react_one_event(
         )
         wait(R_probe)
 
-    with perf.measure('trial_relaxation') as wait:
-        key, R_relaxed, v_relaxed, nlist_relaxed = langevin_relax_with_nlist(
-            key, R_probe,
-            jnp.zeros_like(R) if velocities is None else velocities,
-            ff=ff_trial, shift_fn=shift_fn,
-            masses=jnp.ones((len(R),)) if masses is None else masses,
-            temperature_k=temperature_k, kb_real=kb_real,
-            dt_ps=relaxation_dt_ps, relaxation_time_ps=relaxation_time_ps,
-            thermostat_tau_ps=relaxation_tau_ps,
-            md_energy_fn=md_energy_fn,
-            md_neighbor_fn=md_neighbor_fn,
-            **({"kernel_cache": relaxation_kernel_cache}
-               if relaxation_kernel_cache is not None else {}),
-        )
-        wait(R_relaxed, v_relaxed, nlist_relaxed, key)
+    if direct_mace:
+        # No integration, random draws, or thermostat changes in this branch.
+        # The MC evaluator allocates a fresh graph at R_probe; accepted MD
+        # states receive their own fresh graph and forces in synchronize().
+        R_relaxed = R_probe
+        v_relaxed = jnp.zeros_like(R) if velocities is None else velocities
+        nlist_relaxed = None
+    else:
+        with perf.measure('trial_relaxation') as wait:
+            key, R_relaxed, v_relaxed, nlist_relaxed = langevin_relax_with_nlist(
+                key, R_probe,
+                jnp.zeros_like(R) if velocities is None else velocities,
+                ff=ff_trial, shift_fn=shift_fn,
+                masses=jnp.ones((len(R),)) if masses is None else masses,
+                temperature_k=temperature_k, kb_real=kb_real,
+                dt_ps=relaxation_dt_ps, relaxation_time_ps=relaxation_time_ps,
+                thermostat_tau_ps=relaxation_tau_ps,
+                md_energy_fn=md_energy_fn,
+                md_neighbor_fn=md_neighbor_fn,
+                **({"kernel_cache": relaxation_kernel_cache}
+                   if relaxation_kernel_cache is not None else {}),
+            )
+            wait(R_relaxed, v_relaxed, nlist_relaxed, key)
 
     if not bool(jnp.all(jnp.isfinite(R_relaxed))) or not bool(jnp.all(jnp.isfinite(v_relaxed))):
         return key, False, ff, sys, {
@@ -430,7 +474,20 @@ def maybe_react_one_event(
             "p_total": 0.0,
             "p_acc": 0.0,
             "candidate_records": candidate_records,
+            **geometry_info,
         }, R
+
+    if explicit_geometry:
+        if not direct_mace:
+            geometry_info["mace_relaxed_distances"] = mace_geometry.distances(
+                R_relaxed, reaction, cand, ff_trial.disp_fn,
+            )[:2]
+        if not mace_geometry.in_basin(
+            R_relaxed, reaction, cand, ff_trial.disp_fn,
+            product=cand.direction == "forward",
+        ):
+            return geometry_rejection("mace_product_probe_failed" if direct_mace
+                                      else "mace_relaxed_product_absent")
 
     with perf.measure('reaction_energy_after') as wait:
         if mc_energy_evaluator is None:
@@ -462,6 +519,7 @@ def maybe_react_one_event(
         "sigma_mid": sigma_mid,
         "sigma_width": sigma_width,
         "candidate_records": candidate_records,
+        **geometry_info,
     }
 
     if not accepted:

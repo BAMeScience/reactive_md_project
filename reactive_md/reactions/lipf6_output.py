@@ -503,6 +503,17 @@ class LiPF6OutputObserver:
         else:
             self._print_rejected(info)
 
+        if "mace_probe_distances" in info or str(info.get("reason", "")).startswith("mace_"):
+            label = "Common LJ proposal" if info.get("common_lj_geometry") else "MACE proposal"
+            if info.get("mace_direct_probe"):
+                print(f"[step {step}] {label}: {info.get('reason', 'accepted' if events else 'energy_rejected')}; "
+                      f"probe (P-F, Li-F)={info.get('mace_probe_distances')}; "
+                      f"relaxation=disabled; direct dE (eV)={info.get('dE')}", flush=True)
+            else:
+                print(f"[step {step}] {label}: {info.get('reason', 'accepted' if events else 'energy_rejected')}; "
+                      f"probe (P-F, Li-F)={info.get('mace_probe_distances')}; "
+                      f"relaxed (P-F, Li-F)={info.get('mace_relaxed_distances')}", flush=True)
+
         _write_rate_check(
             event_file=self.event_file, step=step, info=info,
             reacted_count=reacted_count,

@@ -73,6 +73,8 @@ def cycle(monkeypatch):
         np.testing.assert_array_equal(velocities, c.v)
         c.relaxed_R = positions + .125
         v = c.relaxed_v
+        if c.invalid == 'recombined':
+            c.relaxed_R = c.R
         if c.invalid == 'positions':
             c.relaxed_R = c.relaxed_R.at[0, 0].set(jnp.nan)
         if c.invalid == 'velocities':
@@ -222,3 +224,84 @@ def test_mc_performance_preserves_outcome(cycle, monkeypatch, capsys,
     np.testing.assert_array_equal(baseline[-1], measured[-1])
     np.testing.assert_array_equal(baseline[3].pf6_reacted, measured[3].pf6_reacted)
     assert baseline[4]['p_total'] == measured[4]['p_total']
+
+
+def test_mace_rejects_recombined_product_before_energy(cycle):
+    c = cycle
+    c.mode, c.invalid = 'mace', 'recombined'
+    result = c.run()
+    assert_unchanged(c, result)
+    info = result[4]
+    assert info['reason'] == 'mace_relaxed_product_absent'
+    assert info['mace_probe_distances'][0] > 2.5
+    assert info['mace_relaxed_distances'][0] < 2.2
+    assert [name for name, _ in c.calls] == ['mace_before', 'build', 'relax']
+
+
+def test_mace_rejects_failed_probe_without_relaxation(cycle):
+    c = cycle
+    c.mode = 'mace'
+    # The only candidate rays coincide; block their proposed F location.
+    c.R = jnp.concatenate([c.R, jnp.array([[0.,0.,4.2]])])
+    result = c.run()
+    assert_unchanged(c, result)
+    assert result[4]['reason'] == 'mace_product_probe_failed'
+    assert not c.calls
+
+
+@pytest.mark.parametrize('after', [4., 7., float('nan'), float('inf')])
+def test_direct_mace_uses_probe_without_relaxation(cycle, after):
+    c = cycle
+    c.mode, c.after = 'mace', after
+    result = c.run(relaxation_time_ps=0.)
+    _, accepted, ff, sys, info, R = result
+    assert [name for name, _ in c.calls] == ['mace_before', 'build', 'mace_after']
+    np.testing.assert_array_equal(c.calls[0][1], c.R)
+    probe = c.calls[-1][1]
+    assert rm.mace_geometry.in_basin(probe, c.reaction,
+        ReactionCandidate(0, 7, 6, 4.4, 1.6), c.ff.disp_fn, product=True)
+    assert info['mace_direct_probe'] is True
+    assert 'mace_relaxed_distances' not in info
+    if after == 4.:
+        assert accepted and ff is c.trial_ff
+        np.testing.assert_array_equal(R, probe)
+        np.testing.assert_array_equal(info['_relaxed_velocities'], c.v)
+        assert info['relaxation_time_ps'] == 0.
+        np.testing.assert_array_equal(sys.pf6_reacted, [True])
+    else:
+        assert_unchanged(c, result)
+
+
+@pytest.mark.parametrize('mode', ['classical', 'hybrid'])
+def test_direct_relaxation_not_allowed_for_other_modes(cycle, mode):
+    cycle.mode = mode
+    with pytest.raises(ValueError, match='Zero trial relaxation'):
+        cycle.run(relaxation_time_ps=0.)
+    assert not cycle.calls
+
+
+@pytest.mark.parametrize('mode', ['classical', 'hybrid', 'mace'])
+@pytest.mark.parametrize('recombined', [False, True])
+def test_common_lj_protocol(cycle, mode, recombined):
+    c = cycle
+    c.mode = mode
+    if recombined:
+        c.invalid = 'recombined'
+    result = c.run(common_lj_geometry=True)
+    assert result[1] == (not recombined)
+    assert result[4]['common_lj_geometry']
+    pf, lif = result[4]['mace_probe_distances']
+    assert pf >= 3.63281
+    assert lif == pytest.approx(1.80029804488, abs=3e-6)
+    if recombined:
+        assert_unchanged(c, result)
+        assert result[4]['reason'] == 'mace_relaxed_product_absent'
+
+
+def test_common_lj_direct(cycle):
+    cycle.mode = 'mace'
+    result = cycle.run(common_lj_geometry=True, relaxation_time_ps=0.)
+    assert result[1]
+    assert result[4]['mace_direct_probe']
+    assert not any(name == 'relax' for name, _ in cycle.calls)
+    assert result[4]['mace_probe_distances'][1] == pytest.approx(1.80029804488, abs=3e-6)
