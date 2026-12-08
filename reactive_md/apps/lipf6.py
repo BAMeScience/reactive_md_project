@@ -52,6 +52,13 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
          checkpoint_every_steps: int | None = None,
          restart_path: str | None = None):
     """Run LiPF6 MD; cfg.steps is the total target step on restart."""
+    if cfg.mace_model_file is not None:
+        if not (cfg.use_mace_mc or cfg.use_mace_md):
+            raise ValueError("Local MACE model requires a MACE backend")
+        if cfg.mace_source != "mp" or cfg.mace_variant is not None:
+            raise ValueError("Local MACE model cannot be combined with a foundation selection")
+        if not Path(cfg.mace_model_file).expanduser().is_file():
+            raise FileNotFoundError(cfg.mace_model_file)
     if cfg.reaction_mode not in ("metropolis", "rate"):
         raise ValueError(f"Unsupported reaction mode: {cfg.reaction_mode!r}")
     if cfg.common_lj_geometry and cfg.reaction_mode != "metropolis":
@@ -255,6 +262,7 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
     md_energy_fn = None
     md_neighbor_fn = None
     md_backend_id = None
+    mc_backend_id = None
     relaxation_kernel_cache = None
     # Classical Metropolis is the default when MACE-MC is disabled.
     beta = 1.0 / (cfg.kb_real * cfg.temperature_k)
@@ -279,17 +287,29 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
 
         print("Unique atom types:", np.unique(atom_types))
         print("Unique atomic numbers:", np.unique(z_atomic))
-        print(
-            f"Loading MACE model: source={cfg.mace_source}, "
-            f"variant={cfg.mace_variant}"
-        )
-
+        local_model = cfg.mace_model_file is not None
+        if local_model:
+            print(f"Loading local MACE model: {cfg.mace_model_file}")
+        else:
+            print(f"Loading MACE model: source={cfg.mace_source}, variant={cfg.mace_variant}")
         model_result = build_mace_model(
             source=cfg.mace_source,
             variant=cfg.mace_variant,
-            **({"return_backend_id": True} if checkpoint_enabled and cfg.use_mace_md else {}),
+            **({"model_file": cfg.mace_model_file,
+                "required_atomic_numbers": np.unique(z_atomic)} if local_model else {}),
+            **({"return_backend_id": True} if local_model or (checkpoint_enabled and cfg.use_mace_md) else {}),
         )
         jax_model, jax_model_config, _torch_config = model_result[:3]
+        if local_model:
+            print(f"Local MACE model identity: {model_result[3]}")
+            if checkpoint_enabled and cfg.use_mace_mc and not cfg.use_mace_md:
+                from ..mace_identity import fingerprint
+                mc_backend_id = fingerprint(model_result[3], z_atomic,
+                                            cfg.mace_dr_threshold, cfg.mace_capacity_multiplier,
+                                            cfg.mace_graph_format, cfg.mace_energy_only,
+                                            cfg.sigma_mid, cfg.sigma_width, cfg.allow_reverse_mc,
+                                            cfg.relaxation_time_ps, cfg.relaxation_dt_ps,
+                                            cfg.relaxation_tau_ps, cfg.common_lj_geometry)
         if checkpoint_enabled and cfg.use_mace_md:
             from ..mace_identity import fingerprint
             md_backend_id = fingerprint(
@@ -481,6 +501,7 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             md_energy_fn=md_energy_fn,
             md_neighbor_fn=md_neighbor_fn,
             **({"md_backend_id": md_backend_id} if md_backend_id is not None else {}),
+            **({"mc_backend_id": mc_backend_id} if mc_backend_id is not None else {}),
         )
 
     return _result
@@ -594,8 +615,9 @@ def cli(argv=None):
                         help="MACE graph representation (sparse is opt-in)")
     parser.add_argument("--mace-energy-only", action="store_true",
                         help="Experimental: disable internal model force calculation; benchmark first")
-    parser.add_argument("--mace-source", default=default_cfg.mace_source)
-    parser.add_argument("--mace-variant", default=default_cfg.mace_variant)
+    parser.add_argument("--mace-source", default=None)
+    parser.add_argument("--mace-variant", default=None)
+    parser.add_argument("--mace-model-file", help="Trusted local single-head MACE Torch model (.model)")
     parser.add_argument(
         "--mace-dr-threshold",
         type=float,
@@ -608,6 +630,11 @@ def cli(argv=None):
     )
 
     args = parser.parse_args(argv)
+    if args.mace_model_file is not None:
+        if args.mace_source is not None or args.mace_variant is not None:
+            parser.error("--mace-model-file cannot be combined with --mace-source or --mace-variant")
+        if not (args.use_mace_mc or args.use_mace_md):
+            parser.error("--mace-model-file requires --use-mace-mc or --use-mace-md")
 
     cfg = SimConfig(
         data_file=str(Path(args.data).expanduser().resolve()),
@@ -649,7 +676,8 @@ def cli(argv=None):
         candidate_log_top_n=args.candidate_log_top_n,
         use_mace_mc=args.use_mace_mc,
         use_mace_md=args.use_mace_md,
-        mace_source=args.mace_source,
+        mace_source=args.mace_source if args.mace_source is not None else default_cfg.mace_source,
+        mace_model_file=str(Path(args.mace_model_file).expanduser().resolve()) if args.mace_model_file is not None else None,
         mace_variant=args.mace_variant,
         mace_dr_threshold=args.mace_dr_threshold,
         mace_capacity_multiplier=args.mace_capacity_multiplier,

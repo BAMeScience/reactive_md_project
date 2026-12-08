@@ -195,3 +195,54 @@ def test_energy_only_adapter_preserves_external_gradient(energy_module, monkeypa
     assert float(energy(r)) == 3.
     np.testing.assert_array_equal(jax.grad(energy)(r), 2*r)
     assert flags == [not energy_only, not energy_only]
+
+
+def test_local_model_loading_contract(setup_module, monkeypatch, tmp_path):
+    import torch
+    mod = setup_module
+    path = tmp_path / 'custom.model'
+    path.write_bytes(b'test')
+    raw = torch.nn.Module()
+    raw.register_buffer('atomic_numbers', torch.tensor([3, 9, 15]))
+    raw.register_buffer('r_max', torch.tensor(5.))
+    raw.heads = ['Default']
+    load = Mock(return_value=raw)
+    monkeypatch.setattr(torch, 'load', load)
+    assert mod.load_local_model(path) is raw
+    load.assert_called_once_with(path, map_location='cpu', weights_only=False)
+    assert not raw.training
+    raw.heads = ['a', 'b']
+    with pytest.raises(ValueError, match='Multi-head'):
+        mod.load_local_model(path)
+    load.return_value = {'state_dict': {}}
+    with pytest.raises(ValueError, match='serialized'):
+        mod.load_local_model(path)
+
+
+def test_local_model_identity_and_species(setup_module, monkeypatch, tmp_path):
+    import torch
+    mod = setup_module
+    path = tmp_path / 'custom.model'
+    path.write_bytes(b'first')
+    raw = torch.nn.Module()
+    raw.register_buffer('atomic_numbers', torch.tensor([3, 9]))
+    monkeypatch.setattr(mod, 'load_local_model', lambda p: raw)
+    monkeypatch.setattr(mod, 'load_foundation_model', Mock(side_effect=AssertionError))
+    monkeypatch.setattr(mod, 'get_torch_device', lambda: 'cpu')
+    monkeypatch.setattr(mod, 'configure_torch_runtime', lambda *a, **kw: 'cpu')
+    monkeypatch.setattr(mod, 'extract_config_mace_model', lambda m: {'r_max': 5.})
+    monkeypatch.setattr(mod, 'convert_model', lambda *a: (None, None, {'r_max': 5.}))
+    state = SimpleNamespace(to_pure_dict=lambda: {'w': np.array([1.])})
+    monkeypatch.setattr(mod, 'nnx', SimpleNamespace(merge=lambda *a: None, state=lambda m: state))
+    monkeypatch.setattr('importlib.metadata.version', lambda name: 'test-version')
+    def identity(p):
+        return mod.build_mace_model(model_file=p, required_atomic_numbers=[3, 9],
+                                    return_backend_id=True)[3]
+    first = identity(path)
+    copy = tmp_path / 'copy.model'
+    copy.write_bytes(path.read_bytes())
+    assert identity(copy) == first
+    path.write_bytes(b'second')
+    assert identity(path) != first
+    with pytest.raises(ValueError, match='lacks atomic numbers'):
+        mod.build_mace_model(model_file=path, required_atomic_numbers=[15])

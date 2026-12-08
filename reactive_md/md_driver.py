@@ -139,6 +139,7 @@ def run_md_nvt(
     md_energy_fn=None,
     md_neighbor_fn=None,
     md_backend_id: str | None = None,
+    mc_backend_id: str | None = None,
 ) -> MDRunResult:
     """Generic NVT driver with optional checkpoint/restart.
 
@@ -202,6 +203,8 @@ def run_md_nvt(
     metadata = _restart_metadata(cfg, box, masses, float_dtype)
     if mace_md:
         metadata["md_backend_id"] = md_backend_id
+    if mc_backend_id is not None:
+        metadata["mc_backend_id"] = mc_backend_id
     # Preserve old metadata exactly for legacy runs; never silently switch
     # the experimental energy adapter on restart (including hybrid MC).
     if cfg.mace_energy_only:
