@@ -59,7 +59,7 @@ ipython_pygments_lexers==1.1.1
 ipywidgets==8.1.7
 isoduration==20.11.0
 jax==0.6.2
--e git+https://github.com/DRosen285/jax-md.git@05a78d245dc691e47cfe3796c3614af797607208#egg=jax_md
+-e git+https://github.com/DRosen285/jax-md.git@a529a6d5c52cc2fbae93a242c09bcfb08abed256#egg=jax_md
 jaxlib==0.6.2
 jedi==0.19.2
 Jinja2==3.1.6
@@ -86,7 +86,7 @@ kiwisolver==1.4.8
 lightning-utilities==0.15.2
 lmdb==1.7.3
 -e git+https://github.com/ACEsuit/mace.git@a8e279a03985365af2ed6bd8c1cda3341230e0db#egg=mace_torch
--e git+https://github.com/ACEsuit/mace-jax.git@7f7e3ae45336764e72bc50811603381f5785e3af#egg=mace_jax
+-e git+https://github.com/ACEsuit/mace-jax.git@19cf364a405fcf9f2f82590a98d61bc870e05881#egg=mace_jax
 markdown-it-py==3.0.0
 MarkupSafe==3.0.2
 matplotlib==3.10.3
