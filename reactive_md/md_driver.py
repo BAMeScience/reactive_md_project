@@ -211,6 +211,8 @@ def run_md_nvt(
         metadata["mace_energy_only"] = True
     if cfg.mace_graph_format != "dense":
         metadata["mace_graph_format"] = cfg.mace_graph_format
+    if cfg.mace_equivariance_backend != "jax" or cfg.mace_conv_fusion:
+        metadata["mace_equivariance"] = (cfg.mace_equivariance_backend, cfg.mace_conv_fusion)
     if getattr(cfg, "common_lj_geometry", False):
         metadata["common_lj_geometry"] = ("lipf6-common-lj-v1", float(cfg.relaxation_time_ps),
                                           float(cfg.relaxation_dt_ps), float(cfg.relaxation_tau_ps))

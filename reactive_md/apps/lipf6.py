@@ -77,6 +77,13 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
         raise ValueError("Unsupported MACE graph format")
     if cfg.mace_graph_format != "dense" and not (cfg.use_mace_mc or cfg.use_mace_md):
         raise ValueError("Sparse graph requires a MACE backend")
+    if cfg.mace_equivariance_backend not in ("jax", "openeq", "cueq"):
+        raise ValueError("Unsupported MACE equivariance backend")
+    accelerated = cfg.mace_equivariance_backend != "jax"
+    if (accelerated or cfg.mace_conv_fusion) and not (cfg.use_mace_mc or cfg.use_mace_md):
+        raise ValueError("MACE equivariance acceleration requires a MACE backend")
+    if cfg.mace_conv_fusion and not accelerated:
+        raise ValueError("MACE convolution fusion requires openeq or cueq")
     if cfg.mace_energy_only and not (cfg.use_mace_mc or cfg.use_mace_md):
         raise ValueError("mace_energy_only requires a MACE backend")
     if restart_path is not None and checkpoint_path is None:
@@ -297,19 +304,21 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             variant=cfg.mace_variant,
             **({"model_file": cfg.mace_model_file,
                 "required_atomic_numbers": np.unique(z_atomic)} if local_model else {}),
-            **({"return_backend_id": True} if local_model or (checkpoint_enabled and cfg.use_mace_md) else {}),
+            **({"equivariance_backend": cfg.mace_equivariance_backend,
+                "conv_fusion": cfg.mace_conv_fusion} if accelerated else {}),
+            **({"return_backend_id": True} if local_model or (checkpoint_enabled and (cfg.use_mace_md or accelerated)) else {}),
         )
         jax_model, jax_model_config, _torch_config = model_result[:3]
         if local_model:
             print(f"Local MACE model identity: {model_result[3]}")
-            if checkpoint_enabled and cfg.use_mace_mc and not cfg.use_mace_md:
-                from ..mace_identity import fingerprint
-                mc_backend_id = fingerprint(model_result[3], z_atomic,
-                                            cfg.mace_dr_threshold, cfg.mace_capacity_multiplier,
-                                            cfg.mace_graph_format, cfg.mace_energy_only,
-                                            cfg.sigma_mid, cfg.sigma_width, cfg.allow_reverse_mc,
-                                            cfg.relaxation_time_ps, cfg.relaxation_dt_ps,
-                                            cfg.relaxation_tau_ps, cfg.common_lj_geometry)
+        if (local_model or accelerated) and checkpoint_enabled and cfg.use_mace_mc and not cfg.use_mace_md:
+            from ..mace_identity import fingerprint
+            mc_backend_id = fingerprint(model_result[3], z_atomic,
+                                        cfg.mace_dr_threshold, cfg.mace_capacity_multiplier,
+                                        cfg.mace_graph_format, cfg.mace_energy_only,
+                                        cfg.sigma_mid, cfg.sigma_width, cfg.allow_reverse_mc,
+                                        cfg.relaxation_time_ps, cfg.relaxation_dt_ps,
+                                        cfg.relaxation_tau_ps, cfg.common_lj_geometry)
         if checkpoint_enabled and cfg.use_mace_md:
             from ..mace_identity import fingerprint
             md_backend_id = fingerprint(
@@ -347,6 +356,9 @@ def main(cfg: SimConfig, *, reaction_step_factory=None,
             **({"energy_only": True} if cfg.mace_energy_only else {}),
             **({"graph_format": cfg.mace_graph_format} if cfg.mace_graph_format != "dense" else {}),
         )
+        if accelerated:
+            print(f"MACE equivariance backend: {cfg.mace_equivariance_backend}, "
+                  f"convolution fusion: {cfg.mace_conv_fusion}")
         print(f"MACE graph format: {cfg.mace_graph_format}")
         if cfg.mace_energy_only:
             print("MACE energy-only adapter: experimental (validated model required)")
@@ -613,6 +625,11 @@ def cli(argv=None):
     parser.add_argument("--mace-graph-format", choices=("dense", "sparse"),
                         default=default_cfg.mace_graph_format,
                         help="MACE graph representation (sparse is opt-in)")
+    parser.add_argument("--mace-equivariance-backend", choices=("jax", "openeq", "cueq"),
+                        default=default_cfg.mace_equivariance_backend,
+                        help="Optional channel-wise tensor product backend (default: jax)")
+    parser.add_argument("--mace-conv-fusion", action="store_true",
+                        help="Fuse tensor products and aggregation with openeq or cueq")
     parser.add_argument("--mace-energy-only", action="store_true",
                         help="Experimental: disable internal model force calculation; benchmark first")
     parser.add_argument("--mace-source", default=None)
@@ -630,6 +647,12 @@ def cli(argv=None):
     )
 
     args = parser.parse_args(argv)
+    if (args.mace_equivariance_backend != "jax" or args.mace_conv_fusion) and not (
+        args.use_mace_mc or args.use_mace_md
+    ):
+        parser.error("MACE equivariance acceleration requires --use-mace-mc or --use-mace-md")
+    if args.mace_conv_fusion and args.mace_equivariance_backend == "jax":
+        parser.error("--mace-conv-fusion requires openeq or cueq")
     if args.mace_model_file is not None:
         if args.mace_source is not None or args.mace_variant is not None:
             parser.error("--mace-model-file cannot be combined with --mace-source or --mace-variant")
@@ -683,6 +706,8 @@ def cli(argv=None):
         mace_capacity_multiplier=args.mace_capacity_multiplier,
         mace_energy_only=args.mace_energy_only,
         mace_graph_format=args.mace_graph_format,
+        mace_equivariance_backend=args.mace_equivariance_backend,
+        mace_conv_fusion=args.mace_conv_fusion,
         common_lj_geometry=args.common_lj_geometry,
     )
 

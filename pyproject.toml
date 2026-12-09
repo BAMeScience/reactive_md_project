@@ -32,6 +32,10 @@ mace = [
     "mace-torch @ git+https://github.com/ACEsuit/mace.git@a8e279a03985365af2ed6bd8c1cda3341230e0db",
 ]
 
+# The JAX extension must be built separately with --no-build-isolation.
+# See README for the two-step installation.
+openeq = ["openequivariance[jax]==0.6.8"]
+
 [tool.hatch.metadata]
 allow-direct-references = true 
 

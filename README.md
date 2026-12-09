@@ -108,6 +108,35 @@ The five supported combinations are:
 
 MACE-MC is not used in rate mode. Metropolis with MACE-MD requires MACE-MC; the classical trial-energy path does not support MACE relaxation neighbor lists. Unsupported combinations are rejected at application entry. Post-reaction relaxation uses the selected MD energy and neighbor-list backend.
 
+### Optional fused MACE convolutions
+
+Standard JAX remains the default. For CUDA nodes, install OpenEquivariance in
+an existing MACE-enabled environment using the same JAX version:
+
+```bash
+python -m pip install "openequivariance[jax]==0.6.8"
+python -m pip install "openequivariance_extjax==0.6.8" --no-build-isolation
+python -m pip check
+```
+
+The `openeq` optional extra installs the first package only; the extension
+requires the separate build above. In the GPU batch job set `OEQ_NOTORCH=1`,
+`JAX_ENABLE_X64=True`, and `JAX_PLATFORMS=cuda`. Add the following to the
+existing MACE-MD or MACE-MC command:
+
+```text
+--mace-equivariance-backend openeq --mace-conv-fusion --mace-graph-format sparse
+```
+
+Backend selection enables channel-wise tensor products; fusion is separately
+opt-in. `cueq` is also selectable but has not been validated in this workflow.
+Use a new checkpoint/output set when changing backend or fusion. Accelerated
+checkpoints record backend configuration and package versions; legacy default
+JAX metadata is unchanged. GPU aggregation may be nondeterministic. The
+standalone OpenEquivariance energy/force benchmark passed for a 5,264-atom
+system; production integration and reaction/restart validation are pending.
+
+
 ## LiPF6 reaction model
 
 The example models

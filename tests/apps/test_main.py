@@ -238,9 +238,11 @@ def test_mace_checkpoint_identity_forwarded_to_generic_driver(
     energy = types.ModuleType('reactive_md.mace_energy')
     model_id = ['weights-a']
     calls = []
+    build_calls = []
 
     def build(**kwargs):
         assert kwargs['return_backend_id'] is True
+        build_calls.append(kwargs)
         return None, None, None, model_id[0]
 
     setup.build_mace_model = build
@@ -273,6 +275,11 @@ def test_mace_checkpoint_identity_forwarded_to_generic_driver(
     assert calls[-1]['md_backend_id'] != original
     lipf6_app.main(replace(cfg, mace_graph_format="sparse"), checkpoint_path=path)
     assert calls[-1]["md_backend_id"] != original
+    assert 'equivariance_backend' not in build_calls[-1]
+    lipf6_app.main(replace(cfg, mace_equivariance_backend='openeq', mace_conv_fusion=True),
+                   checkpoint_path=path)
+    assert build_calls[-1]['equivariance_backend'] == 'openeq'
+    assert build_calls[-1]['conv_fusion'] is True
     model_id[0] = 'weights-b'
     lipf6_app.main(cfg, checkpoint_path=path)
     assert calls[-1]['md_backend_id'] != original
@@ -300,3 +307,56 @@ def test_cli_sparse_graph_is_explicit(monkeypatch):
     lipf6_app.cli(['--data', 'data', '--settings', 'settings', '--use-mace-mc'])
     lipf6_app.cli(['--data', 'data', '--settings', 'settings', '--use-mace-mc', '--mace-graph-format', 'sparse'])
     assert [c.mace_graph_format for c in configs] == ['dense', 'sparse']
+
+
+def test_accelerated_hybrid_checkpoint_identity(monkeypatch, mocked_parser, tmp_path):
+    from dataclasses import replace
+
+    setup = types.ModuleType('reactive_md.mace_setup')
+    energy = types.ModuleType('reactive_md.mace_energy')
+    model_id = ['accelerated-model-a']
+    calls = []
+    builds = []
+
+    def build(**kwargs):
+        builds.append(kwargs)
+        return None, {}, None, model_id[0]
+
+    setup.build_mace_model = build
+    energy.build_mace_energy_system = lambda **kw: (
+        None, None, object(), lambda nl: lambda R, **kw: jnp.asarray(2.0)
+    )
+    monkeypatch.setitem(sys.modules, setup.__name__, setup)
+    monkeypatch.setitem(sys.modules, energy.__name__, energy)
+    monkeypatch.setattr(lipf6_app, 'run_md_nvt_with_reactions',
+                        lambda key, **kw: calls.append(kw))
+    cfg = SimConfig(use_mace_mc=True, mace_equivariance_backend='openeq',
+                    mace_conv_fusion=True)
+    path = str(tmp_path / 'state.pkl')
+    lipf6_app.main(cfg, checkpoint_path=path)
+    assert builds[-1]['return_backend_id'] is True
+    assert builds[-1]['equivariance_backend'] == 'openeq'
+    assert builds[-1]['conv_fusion'] is True
+    first = calls[-1]['mc_backend_id']
+    assert first.startswith('mace-v1:')
+    assert calls[-1]['md_energy_fn'] is None
+    assert 'md_backend_id' not in calls[-1]
+    model_id[0] = 'accelerated-model-b'
+    lipf6_app.main(cfg, checkpoint_path=path)
+    assert calls[-1]['mc_backend_id'] != first
+    lipf6_app.main(replace(cfg, mace_equivariance_backend='jax', mace_conv_fusion=False),
+                   checkpoint_path=path)
+    assert 'mc_backend_id' not in calls[-1]
+    assert 'return_backend_id' not in builds[-1]
+
+
+@pytest.mark.parametrize('cfg,message', [
+    (SimConfig(mace_equivariance_backend='openeq'), 'requires a MACE backend'),
+    (SimConfig(use_mace_mc=True, mace_conv_fusion=True), 'requires openeq or cueq'),
+    (SimConfig(use_mace_mc=True, mace_equivariance_backend='invalid'), 'Unsupported'),
+])
+def test_invalid_acceleration_fails_before_io(monkeypatch, cfg, message):
+    monkeypatch.setattr(lipf6_app, 'parse_lammps_data',
+                        lambda *a, **kw: pytest.fail('Invalid mode reached input parsing'))
+    with pytest.raises(ValueError, match=message):
+        lipf6_app.main(cfg)

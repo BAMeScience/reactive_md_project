@@ -53,8 +53,26 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
+def _equivariance_config(backend, conv_fusion):
+    if backend not in ("jax", "openeq", "cueq"):
+        raise ValueError(f"Unsupported MACE equivariance backend: {backend!r}")
+    if backend == "jax":
+        if conv_fusion:
+            raise ValueError("MACE convolution fusion requires openeq or cueq")
+        return None
+    from mace_jax.modules.wrapper_ops import EquivarianceConfig
+
+    return EquivarianceConfig(
+        backend=backend, layout="mul_ir",
+        group="O3_e3nn" if backend == "openeq" else "O3",
+        optimize_channelwise=True, conv_fusion=conv_fusion,
+    )
+
+
 def build_mace_model(source="mp", variant="small-0b2", *, return_backend_id=False,
-                     model_file=None, required_atomic_numbers=None):
+                     model_file=None, required_atomic_numbers=None,
+                     equivariance_backend="jax", conv_fusion=False):
+    equivariance_config = _equivariance_config(equivariance_backend, conv_fusion)
     torch_device = configure_torch_runtime(get_torch_device(), deterministic=True)
 
     if model_file is None:
@@ -83,16 +101,45 @@ def build_mace_model(source="mp", variant="small-0b2", *, return_backend_id=Fals
         from importlib.metadata import version
         versions = {name: version(name) for name in
                     ("mace-torch", "mace-jax", "jax", "jax-md", "flax", "torch")}
+        if equivariance_config is not None:
+            packages = ("openequivariance", "openequivariance_extjax") if equivariance_backend == "openeq" else (
+                "cuequivariance", "cuequivariance-jax", "cuequivariance-ops-jax")
+            # Some cuEquivariance installations do not use a separate ops wheel.
+            from importlib.metadata import PackageNotFoundError
+            for name in packages:
+                try:
+                    versions[name] = version(name)
+                except PackageNotFoundError:
+                    versions[name] = None
         model_id = fingerprint(identity_source, identity_variant, versions,
                                type(torch_model), repr(torch_model), torch_config,
                                torch_model.state_dict())
 
     torch_model = torch_model.to(torch_device)
 
-    graphdef, nnx_state, jax_config = convert_model(torch_model, torch_config)
+    graphdef, nnx_state, jax_config = convert_model(
+        torch_model, torch_config,
+        **({"cueq_config": equivariance_config} if equivariance_config is not None else {}),
+    )
     jax_model = nnx.merge(graphdef, nnx_state)
 
+    if equivariance_config is not None:
+        blocks = tuple(jax_model.interactions)
+        if not blocks:
+            raise RuntimeError("Accelerated MACE model has no interaction blocks")
+        for i, block in enumerate(blocks):
+            actual = getattr(block, "equivariance_config", None)
+            if getattr(actual, "backend", None) != equivariance_backend:
+                raise RuntimeError(f"MACE interaction {i} did not retain requested backend")
+            if conv_fusion and not getattr(block, "conv_fusion", False):
+                raise RuntimeError(f"MACE interaction {i} did not activate requested fusion")
+            print(f"MACE interaction {i}: {type(block).__name__}, "
+                  f"TP={type(block.conv_tp).__name__}, "
+                  f"fusion={bool(getattr(block, 'conv_fusion', False))}")
+
     if return_backend_id:
+        if equivariance_config is not None:
+            model_id = fingerprint(model_id, "mace-equivariance-v1", equivariance_config.to_dict())
         # Include the converted parameters and configuration, not only source weights.
         model_id = fingerprint(model_id, jax_config, nnx.state(jax_model).to_pure_dict())
         return jax_model, jax_config, torch_config, model_id
