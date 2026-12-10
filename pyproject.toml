@@ -29,7 +29,7 @@ mace = [
     "flax==0.12.2",
     "dm-haiku==0.0.16",
     "mace-jax @ git+https://github.com/ACEsuit/mace-jax.git@19cf364a405fcf9f2f82590a98d61bc870e05881 ; python_version >= '3.11'",
-    "mace-torch @ git+https://github.com/ACEsuit/mace.git@a8e279a03985365af2ed6bd8c1cda3341230e0db",
+    "mace-torch==0.3.16",
 ]
 
 # The JAX extension must be built separately with --no-build-isolation.
