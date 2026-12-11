@@ -71,3 +71,46 @@ def test_unified_cli_routes_arguments(monkeypatch, prefix, target):
     monkeypatch.setattr(a2, 'cli', lambda args: calls.append(('a2', args)))
     cli(prefix + ['--help'])
     assert calls == [(target, ['--help'])]
+
+
+def test_local_model_cli(monkeypatch, tmp_path):
+    from reactive_md.apps import lipf6
+    calls = []
+    monkeypatch.setattr(lipf6, 'main', lambda cfg, **kw: calls.append(cfg))
+    path = tmp_path / 'custom.model'
+    cli(['lipf6', '--data', 'input.data', '--settings', 'input.settings',
+         '--use-mace-mc', '--mace-model-file', str(path)])
+    assert calls[0].mace_model_file == str(path)
+    assert calls[0].mace_variant is None
+
+
+@pytest.mark.parametrize('flags', [[], ['--use-mace-mc', '--mace-source', 'mp'],
+                                  ['--use-mace-mc', '--mace-variant', 'small-0b2']])
+def test_local_model_cli_conflicts(flags):
+    with pytest.raises(SystemExit) as exc:
+        cli(['lipf6', '--data', 'input.data', '--settings', 'input.settings',
+             '--mace-model-file', 'custom.model', *flags])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize('backend', ['openeq', 'cueq'])
+def test_acceleration_cli(monkeypatch, backend):
+    from reactive_md.apps import lipf6
+    calls = []
+    monkeypatch.setattr(lipf6, 'main', lambda cfg, **kw: calls.append(cfg))
+    base = ['lipf6', '--data', 'input.data', '--settings', 'input.settings', '--use-mace-mc']
+    cli(base)
+    cli(base + ['--mace-equivariance-backend', backend, '--mace-conv-fusion'])
+    assert (calls[0].mace_equivariance_backend, calls[0].mace_conv_fusion) == ('jax', False)
+    assert (calls[1].mace_equivariance_backend, calls[1].mace_conv_fusion) == (backend, True)
+
+
+@pytest.mark.parametrize('flags', [
+    ['--mace-equivariance-backend', 'openeq'],
+    ['--use-mace-mc', '--mace-conv-fusion'],
+    ['--use-mace-mc', '--mace-equivariance-backend', 'invalid'],
+])
+def test_invalid_acceleration_cli(flags):
+    with pytest.raises(SystemExit) as exc:
+        cli(['lipf6', '--data', 'input.data', '--settings', 'input.settings', *flags])
+    assert exc.value.code == 2

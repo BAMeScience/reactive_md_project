@@ -2,7 +2,7 @@
 
 Reactive molecular dynamics with topology-changing reactions, built on [JAX-MD](https://github.com/jax-md/jax-md). The development repository supports classical OPLS-AA molecular dynamics, rate-based and Metropolis reaction schemes, and optional [MACE-JAX](https://github.com/ACEsuit/mace-jax) energy and force evaluation.
 
-> **Development status (November 2026):** Short LiPF6 benchmarks have demonstrated MACE-JAX NVT integration and one accepted reaction in each of the rate and MACE-Metropolis modes. These are integration smoke tests, **not** production validation. Reactive runs have shown GPU memory-allocation warnings, and longer reactive runs and MD continuation after accepted reactions still need validation. See [Validation status](#validation-status-and-known-limitations).
+> **Development status (December 2026):** Phase 8 adds local pretrained MACE models and optional OpenEquivariance convolution fusion. Full MACE and hybrid simulations have run with the larger model on a 5,264-atom electrolyte system; checkpoint continuation has been demonstrated for both. See [Validation status](#validation-status-and-known-limitations) for the scope of these results.
 
 ## Features
 
@@ -11,12 +11,131 @@ Reactive molecular dynamics with topology-changing reactions, built on [JAX-MD](
 - LiPF6 decomposition example, with rate-based or sigma-gated Metropolis proposals.
 - Optional activation-energy-derived reaction rates.
 - Optional MACE-JAX **MD forces** (`--use-mace-md`) and **Metropolis energies** (`--use-mace-mc`), selectable in the five supported combinations below.
-- Post-reaction Langevin relaxation and neighbor-list/force synchronization. The MACE-backed relaxation path is under active integration testing.
+- Local single-head pretrained MACE model files (`--mace-model-file`).
+- Optional OpenEquivariance acceleration, convolution fusion and sparse MACE neighbor lists.
+- Post-reaction Langevin relaxation and neighbor-list/force synchronization.
 - Experimental A2 reaction handlers and compatibility entry points.
 
 ## Installation
 
-Requires Python 3.12 or later and a JAX/JAX-MD-compatible environment. From the repository root:
+Python 3.12 is the tested environment. Two installation paths are available:
+a basic package installation using `pyproject.toml`, or a pinned Linux/CUDA 13
+HPC environment using `requirements.txt`.
+
+### Reproducible GPU environment (Linux, CUDA 13)
+
+The requirements file records the tested GPU software stack, including
+JAX/JAXLIB 0.10.1, the compatible JAX-MD fork and MACE-JAX Git revisions,
+and OpenEquivariance 0.6.8. It is an environment snapshot, not a
+platform-independent lockfile. A clean installation from this snapshot
+still needs validation.
+
+Prerequisites: `uv`, Git, CMake, a compatible C++ compiler, and an NVIDIA
+driver supporting the installed CUDA runtime. See the
+[JAX installation guide](https://docs.jax.dev/en/latest/installation.html).
+No administrator privileges are required if these tools are already available.
+
+From the repository root, once the accompanying `install.sh` has been added:
+
+```bash
+bash install.sh
+source .venv/bin/activate
+```
+
+To keep the environment outside the checkout:
+
+```bash
+bash install.sh "$HOME/venvs/reactive_md_v060"
+source "$HOME/venvs/reactive_md_v060/bin/activate"
+```
+
+The installer is intended to create a fresh Python 3.12 environment, install
+pinned requirements, build the OpenEquivariance JAX extension against the
+installed JAX and CUDA toolkit, install the project in editable mode, and
+check dependency consistency. Do not source `install.sh` or use it to replace
+an environment used by running simulations.
+
+### Manual GPU installation and troubleshooting
+
+The following steps can also be used without the installer. Start with a new
+environment:
+
+```bash
+uv venv --python 3.12 --seed .venv
+source .venv/bin/activate
+uv pip install --python "$VIRTUAL_ENV/bin/python" -r requirements.txt
+```
+
+Keep `openequivariance_extjax==0.6.8` commented out in `requirements.txt`:
+the extension must be built separately, after JAX and its build dependencies
+are installed. For a conventional CUDA toolkit available on `PATH`, use:
+
+```bash
+uv pip install --python "$VIRTUAL_ENV/bin/python" \
+    "openequivariance_extjax==0.6.8" --no-build-isolation
+```
+
+For pip-installed CUDA 13 toolkits, CMake may fail to find `nvcc`, `libcudart`
+or `CUDA::nvrtc`. The following configuration was used successfully on a
+second HPC server. Run this alternative extension build command if needed:
+
+```bash
+CUDA_HOME=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"] + "/nvidia/cu13")')
+export CUDA_HOME
+export CUDAToolkit_ROOT="$CUDA_HOME"
+export PATH="$CUDA_HOME/bin:$PATH"
+
+CUDART=$(find "$CUDA_HOME" -name 'libcudart.so.13' -print -quit)
+NVRTC=$(find "$CUDA_HOME" -name 'libnvrtc.so.13' -print -quit)
+
+if [ -x "$CUDA_HOME/bin/nvcc" ] && [ -f "$CUDART" ] && [ -f "$NVRTC" ]; then
+    CMAKE_ARGS="-DCUDAToolkit_ROOT=$CUDA_HOME -DCUDA_CUDART=$CUDART -DCUDA_cudart_LIBRARY=$CUDART -DCUDA_nvrtc_LIBRARY=$NVRTC" \
+    uv pip install --python "$VIRTUAL_ENV/bin/python" \
+        "openequivariance_extjax==0.6.8" --no-build-isolation
+else
+    echo "CUDA compiler or required libraries not found; check toolkit paths."
+fi
+```
+
+After the extension build succeeds, install the package and check dependencies:
+
+```bash
+uv pip install --python "$VIRTUAL_ENV/bin/python" --no-deps -e .
+python -m pip check
+```
+
+Run the CPU regression suite in the new environment:
+
+```bash
+JAX_ENABLE_X64=True JAX_PLATFORMS=cpu python -m pytest -q --strict-markers
+```
+
+The Phase 8 reference result is 418 passed. On HPC systems, verify CUDA and
+OpenEquivariance in an allocated GPU batch job, not on the login node. Use the
+cluster's existing scheduler directives and activate the new environment:
+
+```bash
+export JAX_ENABLE_X64=True
+export JAX_PLATFORMS=cuda
+export OEQ_NOTORCH=1
+python - <<'PYGPU'
+import jax
+import jax_md
+import mace_jax
+import openequivariance.jax
+print("JAX:", jax.__version__)
+print("Devices:", jax.devices())
+print("JAX-MD:", jax_md.__file__)
+print("OpenEquivariance import successful")
+PYGPU
+```
+
+An import check is not a fused-kernel execution test. Validate energy and
+forces on a small system before starting production on a new software stack.
+
+### Basic installation (CPU or existing compatible environment)
+
+From the repository root:
 
 ```bash
 python -m pip install -e .
@@ -28,7 +147,9 @@ For development and MACE support:
 python -m pip install -e ".[dev,mace]"
 ```
 
-The repository's `pyproject.toml` specifies the development dependencies. On a GPU cluster, install a CUDA-enabled JAX build compatible with the cluster's drivers and CUDA runtime; follow the [JAX installation guide](https://docs.jax.dev/en/latest/installation.html). Do not assume a CPU JAX installation provides GPU support.
+These commands use `pyproject.toml` rather than the pinned CUDA 13 snapshot.
+They do not automatically provide a working GPU backend or the compiled
+OpenEquivariance extension.
 
 ## Running LiPF6 simulations
 
@@ -108,6 +229,33 @@ The five supported combinations are:
 
 MACE-MC is not used in rate mode. Metropolis with MACE-MD requires MACE-MC; the classical trial-energy path does not support MACE relaxation neighbor lists. Unsupported combinations are rejected at application entry. Post-reaction relaxation uses the selected MD energy and neighbor-list backend.
 
+### Local pretrained MACE models
+
+Use `--mace-model-file /path/to/single-head.model` instead of selecting a
+foundation model with `--mace-source` and `--mace-variant`. Only trusted,
+serialized single-head Torch MACE modules are supported; loading uses pickle.
+The model must cover all atomic species in the system. See
+[Local MACE models](validation/LOCAL_MACE_MODELS.md).
+
+### Optional fused MACE convolutions
+
+Standard JAX remains the default. For CUDA nodes, install OpenEquivariance
+and its JAX extension as described in [Installation](#installation). The
+`openeq` optional extra installs the base package only; the extension requires
+a separate build. In the GPU batch job set `OEQ_NOTORCH=1`,
+`JAX_ENABLE_X64=True`, and `JAX_PLATFORMS=cuda`. Add the following to the
+existing MACE-MD or MACE-MC command:
+
+```text
+--mace-equivariance-backend openeq --mace-conv-fusion --mace-graph-format sparse
+```
+
+Backend selection enables channel-wise tensor products; fusion is separately
+opt-in. `cueq` is also selectable but has not been validated in this workflow.
+Use a new checkpoint/output set when changing backend or fusion. Accelerated
+checkpoints record backend configuration and package versions; legacy default
+JAX metadata is unchanged. GPU aggregation may be nondeterministic.
+
 ## LiPF6 reaction model
 
 The example models
@@ -168,7 +316,7 @@ python -m reactive_md.apps.lipf6 \
 
 Checkpoint/restart is implemented for all five LiPF6 simulation modes, including MACE-MD. Use `--checkpoint-file state.pkl --checkpoint-every 1000` (the interval must be a positive multiple of `--check-every`). To continue, use `--restart-from state.pkl --steps TOTAL_STEPS` with the same original input files, model, simulation settings and output paths. The target step count includes the completed steps. Checkpointed output files must be uncompressed; output beyond the saved boundary is rolled back on restart. A terminal partial reaction interval cannot be extended. Load only trusted checkpoints (pickle format).
 
-MACE-MD checkpoints validate a backend fingerprint and reconstruct both neighbor lists. Regression tests use a differentiable surrogate rather than foundation-model weights. Actual MACE-MP `small-0b2` restart checks have also passed on the LiPF6 benchmark described below. Verify equivalence for your own model, system and software stack before relying on this feature for production.
+MACE-MD checkpoints validate a backend fingerprint and reconstruct both neighbor lists. Local-model and accelerated hybrid checkpoints also validate the MC backend identity. Keep the model, software versions, backend, fusion settings and other original simulation settings unchanged when restarting. Regression tests use a differentiable surrogate rather than foundation-model weights. Actual MACE-MP `small-0b2` restart checks have also passed on the LiPF6 benchmark described below. Verify equivalence for your own model, system and software stack before relying on this feature for production.
 
 Optional performance profiling is available with `REACTIVE_MD_PERFORMANCE=1`. For nested MD, reaction, MACE energy, relaxation and I/O timings, and instructions for analyzing the logs, see [Performance profiling](validation/PERFORMANCE_PROFILING.md). Existing MACE neighbor-list diagnostics can be enabled independently with `REACTIVE_MD_NLIST_DIAGNOSTICS=1`. See [MACE computational optimization and kernel benchmarking](validation/MACE_COMPUTATIONAL_OPTIMIZATION.md) for observer/relaxation reuse, the controlled energy-only experiment and validation instructions.
 
@@ -218,6 +366,35 @@ Archived tests are excluded from default discovery; see
 
 ## Validation status and known limitations
 
+### Phase 8 validation (December 2026)
+
+| Test | Result |
+| --- | --- |
+| reactive-md CPU regression suite | 418 passed |
+| JAX-MD CPU regression suite | 1,419 passed, 154 skipped, 40 subtests passed |
+| 128-atom JAX/OpenEquivariance comparison | Absolute energy difference 3.07e-6 eV; maximum force difference 1.16e-7 eV/Å; RMS force difference 3.10e-8 eV/Å |
+| 5,264-atom fused energy/force evaluation on A100 80 GB | 22.26 GiB compiler-reported temporary memory; median evaluation 0.1734 s; float64 energy and force outputs |
+| Full MACE integrated simulation and checkpoint continuation | Successful |
+| Hybrid classical MD / MACE-MC | 500 ps completed; continuation through step 500001 successful |
+| OpenEquivariance installation | Successful on two HPC servers |
+
+The standalone fused evaluation succeeded where the previous unfused MD
+initialization encountered an out-of-memory error. Compiler temporary memory
+is not total device peak memory, and the two measurements are not a controlled
+memory-reduction comparison. Float64 outputs do not establish that all internal
+model operations use float64. The hybrid run reported five accepted events and
+five reacted PF6 molecules; these counts do not independently establish
+structural decomposition.
+
+Remaining limitations: cuEquivariance is experimental; the clean installation
+procedure has not yet been validated end to end; the JAX-MD lockfile update is
+blocked by an unrelated AMBER dependency; an earlier hybrid MC backend mismatch
+was not explained, although the latest continuation succeeded. Restart tests
+do not establish bitwise trajectory reproducibility. Physical model accuracy
+and equilibrium sampling correctness require separate validation.
+
+### Earlier Phase 6 restart benchmarks
+
 The Phase 6 CPU regression suite passed all 309 tests with strict markers.
 Actual MACE-MP `small-0b2` GPU restart validation on a 5,264-atom
 LiPF6-containing system produced the following results:
@@ -266,4 +443,3 @@ Compatibility imports such as `run_md_nvt_a2` and `run_md_nvt_with_reactions` ar
 ## License
 
 See [LICENSE](LICENSE).
-

@@ -70,3 +70,7 @@ class SimConfig:
     mace_graph_format: str = "dense"
     common_lj_geometry: bool = False
 
+    mace_model_file: str | None = None
+
+    mace_equivariance_backend: str = "jax"
+    mace_conv_fusion: bool = False

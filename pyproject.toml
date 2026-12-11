@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reactive-md"
-version = "0.4.0"
+version = "0.6.0"
 description = "Reactive molecular dynamics framework with topology-changing reactions"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,7 +14,7 @@ dependencies = [
     "jax==0.10.1",
     "jaxlib==0.10.1",
     "jax-cuda13-plugin==0.10.1",
-    "jax-md",
+    "jax-md @ git+https://github.com/DRosen285/jax-md.git@a529a6d5c52cc2fbae93a242c09bcfb08abed256",
     "optax<0.2.6",
 ]
 
@@ -28,9 +28,13 @@ dev = [
 mace = [
     "flax==0.12.2",
     "dm-haiku==0.0.16",
-    "mace-jax @ git+https://github.com/ACEsuit/mace-jax.git",
-    "mace-torch",
+    "mace-jax @ git+https://github.com/ACEsuit/mace-jax.git@19cf364a405fcf9f2f82590a98d61bc870e05881 ; python_version >= '3.11'",
+    "mace-torch==0.3.16",
 ]
+
+# The JAX extension must be built separately with --no-build-isolation.
+# See README for the two-step installation.
+openeq = ["openequivariance[jax]==0.6.8"]
 
 [tool.hatch.metadata]
 allow-direct-references = true 

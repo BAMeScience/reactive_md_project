@@ -139,6 +139,7 @@ def run_md_nvt(
     md_energy_fn=None,
     md_neighbor_fn=None,
     md_backend_id: str | None = None,
+    mc_backend_id: str | None = None,
 ) -> MDRunResult:
     """Generic NVT driver with optional checkpoint/restart.
 
@@ -202,12 +203,16 @@ def run_md_nvt(
     metadata = _restart_metadata(cfg, box, masses, float_dtype)
     if mace_md:
         metadata["md_backend_id"] = md_backend_id
+    if mc_backend_id is not None:
+        metadata["mc_backend_id"] = mc_backend_id
     # Preserve old metadata exactly for legacy runs; never silently switch
     # the experimental energy adapter on restart (including hybrid MC).
     if cfg.mace_energy_only:
         metadata["mace_energy_only"] = True
     if cfg.mace_graph_format != "dense":
         metadata["mace_graph_format"] = cfg.mace_graph_format
+    if cfg.mace_equivariance_backend != "jax" or cfg.mace_conv_fusion:
+        metadata["mace_equivariance"] = (cfg.mace_equivariance_backend, cfg.mace_conv_fusion)
     if getattr(cfg, "common_lj_geometry", False):
         metadata["common_lj_geometry"] = ("lipf6-common-lj-v1", float(cfg.relaxation_time_ps),
                                           float(cfg.relaxation_dt_ps), float(cfg.relaxation_tau_ps))

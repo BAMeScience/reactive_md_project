@@ -195,3 +195,104 @@ def test_energy_only_adapter_preserves_external_gradient(energy_module, monkeypa
     assert float(energy(r)) == 3.
     np.testing.assert_array_equal(jax.grad(energy)(r), 2*r)
     assert flags == [not energy_only, not energy_only]
+
+
+def test_local_model_loading_contract(setup_module, monkeypatch, tmp_path):
+    import torch
+    mod = setup_module
+    path = tmp_path / 'custom.model'
+    path.write_bytes(b'test')
+    raw = torch.nn.Module()
+    raw.register_buffer('atomic_numbers', torch.tensor([3, 9, 15]))
+    raw.register_buffer('r_max', torch.tensor(5.))
+    raw.heads = ['Default']
+    load = Mock(return_value=raw)
+    monkeypatch.setattr(torch, 'load', load)
+    assert mod.load_local_model(path) is raw
+    load.assert_called_once_with(path, map_location='cpu', weights_only=False)
+    assert not raw.training
+    raw.heads = ['a', 'b']
+    with pytest.raises(ValueError, match='Multi-head'):
+        mod.load_local_model(path)
+    load.return_value = {'state_dict': {}}
+    with pytest.raises(ValueError, match='serialized'):
+        mod.load_local_model(path)
+
+
+def test_local_model_identity_and_species(setup_module, monkeypatch, tmp_path):
+    import torch
+    mod = setup_module
+    path = tmp_path / 'custom.model'
+    path.write_bytes(b'first')
+    raw = torch.nn.Module()
+    raw.register_buffer('atomic_numbers', torch.tensor([3, 9]))
+    monkeypatch.setattr(mod, 'load_local_model', lambda p: raw)
+    monkeypatch.setattr(mod, 'load_foundation_model', Mock(side_effect=AssertionError))
+    monkeypatch.setattr(mod, 'get_torch_device', lambda: 'cpu')
+    monkeypatch.setattr(mod, 'configure_torch_runtime', lambda *a, **kw: 'cpu')
+    monkeypatch.setattr(mod, 'extract_config_mace_model', lambda m: {'r_max': 5.})
+    monkeypatch.setattr(mod, 'convert_model', lambda *a: (None, None, {'r_max': 5.}))
+    state = SimpleNamespace(to_pure_dict=lambda: {'w': np.array([1.])})
+    monkeypatch.setattr(mod, 'nnx', SimpleNamespace(merge=lambda *a: None, state=lambda m: state))
+    monkeypatch.setattr('importlib.metadata.version', lambda name: 'test-version')
+    def identity(p):
+        return mod.build_mace_model(model_file=p, required_atomic_numbers=[3, 9],
+                                    return_backend_id=True)[3]
+    first = identity(path)
+    copy = tmp_path / 'copy.model'
+    copy.write_bytes(path.read_bytes())
+    assert identity(copy) == first
+    path.write_bytes(b'second')
+    assert identity(path) != first
+    with pytest.raises(ValueError, match='lacks atomic numbers'):
+        mod.build_mace_model(model_file=path, required_atomic_numbers=[15])
+
+
+@pytest.mark.parametrize('backend,group', [('openeq', 'O3_e3nn'), ('cueq', 'O3')])
+def test_acceleration_config_and_conversion(setup_module, monkeypatch, backend, group):
+    mod = setup_module
+    raw = Mock()
+    raw.to.return_value = raw
+    raw.state_dict.return_value = {'w': np.array([1.])}
+    torch_config = {'r_max': 6.}
+    config = mod._equivariance_config(backend, True)
+    assert config.to_dict()['group'] == group
+    assert config.to_dict()['optimize_channelwise'] is True
+    assert config.to_dict()['conv_fusion'] is True
+    block = SimpleNamespace(equivariance_config=config, conv_fusion=True, conv_tp=object())
+    model = SimpleNamespace(interactions=[block, block])
+    convert = Mock(return_value=(None, None, {'r_max': 6.}))
+    monkeypatch.setattr(mod, 'get_torch_device', lambda: 'cpu')
+    monkeypatch.setattr(mod, 'configure_torch_runtime', lambda *a, **kw: 'cpu')
+    monkeypatch.setattr(mod, 'load_foundation_model', lambda *a, **kw: raw)
+    monkeypatch.setattr(mod, 'extract_config_mace_model', lambda m: torch_config)
+    monkeypatch.setattr(mod, 'convert_model', convert)
+    state = SimpleNamespace(to_pure_dict=lambda: {'w': np.array([1.])})
+    monkeypatch.setattr(mod, 'nnx', SimpleNamespace(merge=lambda *a: model, state=lambda m: state))
+    versions = {}
+    monkeypatch.setattr('importlib.metadata.version', lambda name: versions.get(name, 'test'))
+    result = mod.build_mace_model(equivariance_backend=backend, conv_fusion=True,
+                                  return_backend_id=True)
+    assert result[0] is model
+    args, kwargs = convert.call_args
+    assert args == (raw, torch_config)
+    assert kwargs['cueq_config'].to_dict() == config.to_dict()
+    assert result[3] == mod.build_mace_model(equivariance_backend=backend, conv_fusion=True,
+                                             return_backend_id=True)[3]
+    versions['openequivariance' if backend == 'openeq' else 'cuequivariance'] = 'changed'
+    assert result[3] != mod.build_mace_model(equivariance_backend=backend, conv_fusion=True,
+                                             return_backend_id=True)[3]
+    block.conv_fusion = False
+    with pytest.raises(RuntimeError, match='did not activate requested fusion'):
+        mod.build_mace_model(equivariance_backend=backend, conv_fusion=True)
+    block.equivariance_config = None
+    with pytest.raises(RuntimeError, match='did not retain requested backend'):
+        mod.build_mace_model(equivariance_backend=backend)
+
+
+def test_invalid_fusion_config(setup_module):
+    assert setup_module._equivariance_config('jax', False) is None
+    with pytest.raises(ValueError, match='requires openeq or cueq'):
+        setup_module._equivariance_config('jax', True)
+    with pytest.raises(ValueError, match='Unsupported'):
+        setup_module._equivariance_config('invalid', False)
