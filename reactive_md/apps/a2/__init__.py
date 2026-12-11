@@ -32,7 +32,7 @@ from reactive_md.forcefield import build_forcefield
 from reactive_md.reactions.a2 import A2Reaction
 from reactive_md.reactions.a2_driver import run_md_nvt_a2
 
-from ..systems.a2 import (
+from reactive_md.systems.a2 import (
     KB_REAL,
     EPSILON,
     SIGMA,
@@ -86,13 +86,13 @@ def cli(argv=None):
     p.add_argument("--mc-energy-mode", choices=("local_solvation", "full"),
                    default="local_solvation")
     p.add_argument("--rdf", action="store_true",
-                   help="Enable your existing a2_rdf.ReactiveA2RDF observer")
+                   help="Enable radial distribution function analysis")
     p.add_argument("--rdf-bin-width", type=float, default=0.1)
     p.add_argument("--rdf-r-max", type=float, default=14.0)
     p.add_argument("--rdf-equilibration-ps", type=float, default=5000.0)
     p.add_argument("--rdf-sample-every-checks", type=int, default=1)
     p.add_argument("--dump", action="store_true",
-                   help="Enable existing a2_lammps_dump.py writer")
+                   help="Enable LAMMPS trajectory output")
     p.add_argument("--dump-every-checks", type=int, default=1)
     p.add_argument("--output-dir", type=Path, required=True)
     args = p.parse_args(argv)
@@ -152,7 +152,7 @@ def cli(argv=None):
     rdf = None
     if args.rdf:
         try:
-            from a2_rdf import ReactiveA2RDF
+            from .rdf import ReactiveA2RDF
         except ImportError as exc:
             p.error(f"--rdf requires your original a2_rdf.py: {exc}")
         rdf = ReactiveA2RDF(
@@ -164,9 +164,9 @@ def cli(argv=None):
     writer = None
     if args.dump:
         try:
-            from a2_lammps_dump import write_lammps_dump_frame
+            from .lammps_dump import write_lammps_dump_frame
         except ImportError as exc:
-            p.error(f"--dump requires a2_lammps_dump.py: {exc}")
+            p.error(f"Cannot load LAMMPS trajectory writer: {exc}")
         writer = write_lammps_dump_frame
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
