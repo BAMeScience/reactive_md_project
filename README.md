@@ -151,6 +151,20 @@ These commands use `pyproject.toml` rather than the pinned CUDA 13 snapshot.
 They do not automatically provide a working GPU backend or the compiled
 OpenEquivariance extension.
 
+### A2 application
+
+The A2 application includes packaged LAMMPS trajectory output
+and online partial RDF analysis. No external helper files
+are required.
+
+Run the application with:
+
+    python -m reactive_md.apps.a2 --help
+
+Enable trajectory output with `--dump` and RDF analysis
+with `--rdf`.
+
+
 ## Running LiPF6 simulations
 
 The LiPF6 application accepts a LAMMPS data file and a corresponding settings file. The application CLI can be invoked directly:
@@ -370,7 +384,7 @@ Archived tests are excluded from default discovery; see
 
 | Test | Result |
 | --- | --- |
-| reactive-md CPU regression suite | 418 passed |
+| reactive-md CPU regression suite | 422 passed |
 | JAX-MD CPU regression suite | 1,419 passed, 154 skipped, 40 subtests passed |
 | 128-atom JAX/OpenEquivariance comparison | Absolute energy difference 3.07e-6 eV; maximum force difference 1.16e-7 eV/Å; RMS force difference 3.10e-8 eV/Å |
 | 5,264-atom fused energy/force evaluation on A100 80 GB | 22.26 GiB compiler-reported temporary memory; median evaluation 0.1734 s; float64 energy and force outputs |
@@ -393,29 +407,6 @@ was not explained, although the latest continuation succeeded. Restart tests
 do not establish bitwise trajectory reproducibility. Physical model accuracy
 and equilibrium sampling correctness require separate validation.
 
-### Earlier Phase 6 restart benchmarks
-
-The Phase 6 CPU regression suite passed all 309 tests with strict markers.
-Actual MACE-MP `small-0b2` GPU restart validation on a 5,264-atom
-LiPF6-containing system produced the following results:
-
-| Simulation | Uninterrupted / split steps | Accepted events | Result |
-| --- | --- | --- | --- |
-| MACE-MD, reactions disabled | 400 / 200 + 200 | 0 | Identical trajectory dumps |
-| Rate MACE | 100 / 50 + 50 | 10 | Identical dumps; numerically equivalent reaction logs |
-| MC MACE | 100 / 50 + 50 | 4 | Identical dumps; numerically equivalent reaction logs |
-
-The reactive runs completed after compiling MACE force evaluation and
-thermostat initialization paths to reduce GPU memory pressure. An earlier
-reactive run failed with a 7.71 GiB allocation request. The successful short
-runs do not establish peak memory requirements or long-duration stability.
-
-See [MACE checkpoint/restart validation](validation/MACE_CHECKPOINT_RESTART.md)
-for the protocol, observed numerical differences and scope of these results.
-The comparisons establish recorded-output equivalence, not bitwise equality
-of all internal checkpoint state or physical model accuracy. The artificial
-reaction parameters used to exercise code paths are **not physical production
-parameters**. Equilibrium sampling correctness remains a separate question.
 
 ## Repository architecture
 
